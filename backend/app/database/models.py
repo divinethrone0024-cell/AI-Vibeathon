@@ -2,6 +2,8 @@
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Float,
@@ -23,6 +25,70 @@ from app.database.connection import Base
 JsonType = JSON().with_variant(JSONB(), "postgresql")
 
 STATUSES = ("queued", "processing", "completed", "failed")
+ROLES = ("super_admin", "organization_admin", "operator", "analyst", "viewer")
+AUDIT_RESULTS = ("Success", "Failed", "Stopped")
+
+# BIGINT on PostgreSQL; SQLite only auto-increments plain INTEGER keys.
+BigIntPk = BigInteger().with_variant(Integer, "sqlite")
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('super_admin','organization_admin','operator','analyst','viewer')",
+            name="ck_users_role",
+        ),
+        # super_admin belongs to the platform (no organization); everyone else to exactly one.
+        CheckConstraint(
+            "(role = 'super_admin' AND organization_id IS NULL) "
+            "OR (role <> 'super_admin' AND organization_id IS NOT NULL)",
+            name="ck_users_role_org",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)  # e.g. USR-001
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)  # stored lowercase
+    name: Mapped[str] = mapped_column(String(255))
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(32))
+    organization_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    organization_name: Mapped[str | None] = mapped_column(String(255))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuditLog(Base):
+    """Append-only record of who did what. Never updated or deleted (DB trigger on PostgreSQL)."""
+
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        CheckConstraint("result IN ('Success','Failed','Stopped')", name="ck_audit_result"),
+        Index("ix_audit_org_time", "organization_id", "created_at"),
+        Index("ix_audit_action_time", "action", "created_at"),
+        Index("ix_audit_actor_action_time", "actor_email", "action", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    organization_id: Mapped[str | None] = mapped_column(String(64))
+    # Deliberately no foreign key: log lines must outlive a deleted user.
+    actor_user_id: Mapped[str | None] = mapped_column(String(32))
+    actor_email: Mapped[str] = mapped_column(String(255))
+    actor_role: Mapped[str | None] = mapped_column(String(32))
+    action: Mapped[str] = mapped_column(String(64))  # e.g. auth.login_failed
+    module: Mapped[str] = mapped_column(String(32))  # auth | video | audit | ...
+    description: Mapped[str] = mapped_column(Text)
+    result: Mapped[str] = mapped_column(String(16))
+    resource_type: Mapped[str | None] = mapped_column(String(32))
+    resource_id: Mapped[str | None] = mapped_column(String(64))
+    ip_address: Mapped[str | None] = mapped_column(String(64))
+    details: Mapped[dict | None] = mapped_column(JsonType)
 
 
 class Analysis(Base):
@@ -40,6 +106,11 @@ class Analysis(Base):
     # Paths are relative to STORAGE_DIR so they are portable and never leak the host layout.
     video_path: Mapped[str] = mapped_column(String(512))
     output_video_path: Mapped[str | None] = mapped_column(String(512))
+    # Tenant that owns this analysis (null = created by the platform super admin).
+    organization_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    created_by: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("users.id", ondelete="SET NULL")
+    )
     status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
     configuration: Mapped[dict] = mapped_column(JsonType)
     video_metadata: Mapped[dict | None] = mapped_column(JsonType)

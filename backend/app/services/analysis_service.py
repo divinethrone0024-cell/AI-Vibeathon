@@ -2,15 +2,15 @@
 import json
 import logging
 
-from fastapi import UploadFile
+from fastapi import Request, UploadFile
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
-from app.database.models import Analysis, Event
+from app.database.models import Analysis, Event, User
 from app.schemas.analysis import AnalysisConfig
-from app.services import storage_service
+from app.services import audit_service, storage_service
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,9 @@ def parse_config(raw: str) -> AnalysisConfig:
         ) from exc
 
 
-def create_analysis(db: Session, upload: UploadFile, config: AnalysisConfig) -> Analysis:
+def create_analysis(
+    db: Session, upload: UploadFile, config: AnalysisConfig, user: User
+) -> Analysis:
     """Validate + store the upload, then insert a queued analysis row."""
     display_name = storage_service.safe_display_name(upload.filename)
     ext = storage_service.validate_type(display_name, upload.content_type)
@@ -49,6 +51,8 @@ def create_analysis(db: Session, upload: UploadFile, config: AnalysisConfig) -> 
     analysis = Analysis(
         id=analysis_id,
         original_filename=display_name,
+        organization_id=user.organization_id,
+        created_by=user.id,
         video_path=video_rel,
         status="queued",
         configuration=config.model_dump(mode="json"),
@@ -69,6 +73,60 @@ def create_analysis(db: Session, upload: UploadFile, config: AnalysisConfig) -> 
 def get_analysis_or_404(db: Session, analysis_id: str) -> Analysis:
     analysis = db.get(Analysis, analysis_id) if storage_service.is_valid_analysis_id(analysis_id) else None
     if analysis is None:
+        raise AppError(404, "analysis_not_found", f"Analysis '{analysis_id}' not found")
+    return analysis
+
+
+def list_analyses(
+    db: Session, user: User, status: str | None, limit: int, offset: int
+) -> tuple[list[tuple[Analysis, int]], int]:
+    """Newest first, limited to the user's organization. Returns ([(analysis, count)], total)."""
+    event_count = (
+        select(func.count(Event.id))
+        .where(Event.analysis_id == Analysis.id)
+        .correlate(Analysis)
+        .scalar_subquery()
+    )
+    query = select(Analysis, event_count)
+    count_query = select(func.count()).select_from(Analysis)
+    if status:
+        query = query.where(Analysis.status == status)
+        count_query = count_query.where(Analysis.status == status)
+    if user.role != "super_admin":
+        query = query.where(Analysis.organization_id == user.organization_id)
+        count_query = count_query.where(Analysis.organization_id == user.organization_id)
+    rows = db.execute(
+        query.order_by(Analysis.created_at.desc(), Analysis.id.desc()).limit(limit).offset(offset)
+    ).all()
+    total = db.scalar(count_query) or 0
+    return [(a, n) for a, n in rows], total
+
+
+def can_access(user: User, analysis: Analysis) -> bool:
+    """Tenant isolation: users only touch their own organization's analyses.
+    The platform super admin is not tied to an organization and can see all."""
+    if user.role == "super_admin":
+        return True
+    return analysis.organization_id is not None and analysis.organization_id == user.organization_id
+
+
+def get_scoped_analysis(
+    db: Session, analysis_id: str, user: User, request: Request | None = None
+) -> Analysis:
+    """404 for unknown AND for other organizations' analyses (never confirm they exist)."""
+    analysis = get_analysis_or_404(db, analysis_id)
+    if not can_access(user, analysis):
+        audit_service.record(
+            "access.denied",
+            "video",
+            f"{user.email} tried to open an analysis of another organization",
+            "Failed",
+            user=user,
+            request=request,
+            resource_type="analysis",
+            resource_id=analysis_id,
+            details={"owner_organization_id": analysis.organization_id},
+        )
         raise AppError(404, "analysis_not_found", f"Analysis '{analysis_id}' not found")
     return analysis
 

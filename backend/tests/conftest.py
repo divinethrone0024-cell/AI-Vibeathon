@@ -11,12 +11,16 @@ _TMP = Path(tempfile.mkdtemp(prefix="nexusvision_tests_"))
 os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", f"sqlite:///{_TMP / 'test.db'}")
 os.environ["STORAGE_DIR"] = str(_TMP / "storage")
 os.environ["AI_ENGINE_PATH"] = ""
+os.environ["JWT_SECRET"] = "test-secret-" + "x" * 40
+os.environ["LOGIN_MAX_ATTEMPTS"] = "5"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.core.config import get_settings  # noqa: E402
+from app.core.security import create_access_token, hash_password  # noqa: E402
 from app.database.connection import Base, SessionLocal, engine  # noqa: E402
+from app.database.models import User  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services import ai_service  # noqa: E402
 from app.workers import analysis_worker  # noqa: E402
@@ -37,8 +41,60 @@ def fresh_db():
     Base.metadata.drop_all(engine)
 
 
+PASSWORD = "Passw0rd!x"
+_PASSWORD_HASH = hash_password(PASSWORD)  # hash once; scrypt is deliberately slow
+_counter = iter(range(1, 10_000))
+
+
+def make_user(role="organization_admin", org="ORG-TEST", email=None, active=True) -> User:
+    n = next(_counter)
+    user = User(
+        id=f"USR-T{n:04d}",
+        email=email or f"{role}{n}@example.com",
+        name=f"Test {role}",
+        role=role,
+        organization_id=None if role == "super_admin" else org,
+        organization_name=None if role == "super_admin" else f"{org} name",
+        password_hash=_PASSWORD_HASH,
+        is_active=active,
+    )
+    with SessionLocal() as session:
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+    return user
+
+
+def auth_headers(user: User) -> dict:
+    return {"Authorization": f"Bearer {create_access_token(user.id)[0]}"}
+
+
 @pytest.fixture
-def client():
+def make_client():
+    """Factory: make_client(role, org) -> TestClient signed in as a new user (.user attached)."""
+    opened = []
+
+    def factory(role="organization_admin", org="ORG-TEST", **kw):
+        user = make_user(role, org, **kw)
+        c = TestClient(app, headers=auth_headers(user))
+        c.__enter__()
+        c.user = user
+        opened.append(c)
+        return c
+
+    yield factory
+    for c in opened:
+        c.__exit__(None, None, None)
+
+
+@pytest.fixture
+def client(make_client):
+    """Default client: an organization admin of ORG-TEST (has every permission tests need)."""
+    return make_client()
+
+
+@pytest.fixture
+def anon_client():
     with TestClient(app) as c:
         yield c
 
