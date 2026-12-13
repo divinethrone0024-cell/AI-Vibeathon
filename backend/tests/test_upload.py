@@ -77,14 +77,21 @@ def test_config_not_json(client, no_worker):
     assert r.json()["error"]["code"] == "invalid_config"
 
 
-def test_config_without_any_rule(client, no_worker):
-    r = upload(client, config={"frame_stride": 5})
-    assert r.status_code == 422
-    assert r.json()["error"]["code"] == "invalid_config"
+def test_zone_and_line_are_both_required(client, no_worker):
+    # The AI pipeline cannot run without both, so reject early with a clear message.
+    for missing, cfg in (
+        ("virtual_line", {"restricted_zone": GOOD_CONFIG["restricted_zone"]}),
+        ("restricted_zone", {"virtual_line": GOOD_CONFIG["virtual_line"]}),
+        ("restricted_zone", {"frame_stride": 5}),
+    ):
+        r = upload(client, config=cfg)
+        assert r.status_code == 422, cfg
+        assert r.json()["error"]["code"] == "invalid_config"
+        assert any(d["field"] == missing for d in r.json()["error"]["details"])
 
 
 def test_config_out_of_range_coordinates(client, no_worker):
-    r = upload(client, config={"virtual_line": [[0, 0], [1.5, 1]]})
+    r = upload(client, config={**GOOD_CONFIG, "virtual_line": [[0, 0], [1.5, 1]]})
     assert r.status_code == 422
     details = r.json()["error"]["details"]
     assert "between 0 and 1" in details[0]["message"]
@@ -93,7 +100,7 @@ def test_config_out_of_range_coordinates(client, no_worker):
 def test_config_self_intersecting_polygon(client, no_worker):
     # edge (0.9,0.9)->(0.5,0.0) crosses edge (0.2,0.9)->(0.1,0.1)? no: use a clear pentagram-like shape
     crossing = [[0.1, 0.1], [0.9, 0.1], [0.1, 0.6], [0.9, 0.6], [0.5, 0.95]]
-    r = upload(client, config={"restricted_zone": crossing})
+    r = upload(client, config={**GOOD_CONFIG, "restricted_zone": crossing})
     assert r.status_code == 422
     assert "must not cross" in r.json()["error"]["details"][0]["message"]
 
@@ -104,9 +111,12 @@ def test_config_bad_stride_and_confidence(client, no_worker):
         assert r.status_code == 422, bad
 
 
-def test_config_unknown_field_rejected(client, no_worker):
-    r = upload(client, config={**GOOD_CONFIG, "surprise": 1})
-    assert r.status_code == 422
+def test_unsupported_fields_are_rejected_not_ignored(client, no_worker):
+    # These were never supported by the AI engine; silently ignoring them would mislead users.
+    for extra in ({"surprise": 1}, {"image_size": 640}, {"detect_unattended": True},
+                  {"track_timeout_seconds": 5}):
+        r = upload(client, config={**GOOD_CONFIG, **extra})
+        assert r.status_code == 422, extra
 
 
 def test_missing_video_or_config(client, no_worker):
@@ -116,6 +126,12 @@ def test_missing_video_or_config(client, no_worker):
     assert r.json()["error"]["code"] == "validation_error"
 
 
-def test_only_line_rule_is_enough(client, no_worker):
-    assert upload(client, config={"virtual_line": [[0.1, 0.5], [0.9, 0.5]]}).status_code == 202
-    assert upload(client, config={"detect_unattended": True}).status_code == 202
+def test_defaults_match_the_pipeline(client, no_worker, db):
+    from app.database.models import Analysis
+    from sqlalchemy import select
+
+    cfg = {"restricted_zone": GOOD_CONFIG["restricted_zone"], "virtual_line": GOOD_CONFIG["virtual_line"]}
+    assert upload(client, config=cfg).status_code == 202
+    saved = db.scalar(select(Analysis)).configuration
+    assert (saved["frame_stride"], saved["confidence_threshold"]) == (5, 0.1)
+    assert (saved["target_width"], saved["target_height"]) == (854, 480)

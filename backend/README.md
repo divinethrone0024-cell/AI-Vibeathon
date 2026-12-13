@@ -89,23 +89,38 @@ The table is append-only: there is no edit/delete API and PostgreSQL rejects `UP
 | GET | `/api/v1/analyses/{id}/video` | MP4, supports Range (Bearer or `?token=`) |
 | GET | `/api/v1/audit-logs` | audit trail |
 
-`config` example (all coordinates normalized 0..1):
+`config` (JSON string; coordinates are normalized 0..1). Both `restricted_zone` and `virtual_line` are
+**required** because the AI pipeline always runs all rules. Unknown fields are rejected, not ignored.
 ```json
-{"restricted_zone": [[0.1,0.1],[0.6,0.1],[0.6,0.9],[0.1,0.9]],
- "virtual_line": [[0.1,0.5],[0.9,0.5]],
- "detect_unattended": false,
- "frame_stride": 5, "confidence_threshold": 0.35,
- "image_size": 640, "track_timeout_seconds": 5.0}
+{"restricted_zone": [[0.39,0.35],[0.61,0.35],[0.89,0.98],[0.15,0.98]],
+ "virtual_line": [[0.28,0.70],[0.78,0.70]],
+ "frame_stride": 5, "confidence_threshold": 0.1,
+ "target_width": 854, "target_height": 480}
 ```
-At least one of `restricted_zone`, `virtual_line`, `detect_unattended` is required.
+Only the two shapes are required; the rest show their defaults (the AI engineer's tested values).
+Event types produced: `restricted_zone_intrusion`, `line_crossing`, `unattended_object_candidate`
+(unattended-object detection runs with the AI engine's built-in settings).
 
 Errors always look like `{"error": {"code": "...", "message": "..."}}`.
 
 ## AI integration
 
-Only `app/services/ai_service.py` touches `ai_engine`. It expects
-`ai_engine.pipeline.video_analysis_pipeline.VideoAnalysisPipeline(config_dict).run(video_path=..., output_dir=...)`
-to write `unified_events.json`, `unified_analysis.mp4` and `evidence/*.jpg` into `output_dir`.
-Until that module exists, jobs end as `failed` with "The AI pipeline is not installed on this server".
-Set `AI_ENGINE_PATH` in `.env` to the folder that contains `ai_engine/` (the repo root).
-Install the AI engine's own requirements in the same venv.
+Only `app/services/ai_service.py` touches `ai_engine`. It builds
+`VideoAnalysisPipeline(normalized_zone, normalized_line, model_path, frame_stride, target_width,
+target_height, confidence_threshold)` for every job (so jobs never share tracker state), calls
+`.run(video_path, output_dir)` and reads `unified_events.json`, `unified_analysis.mp4` and `evidence/*.jpg`
+from the job's own output folder. Server paths in its output are stripped before anything reaches the API.
+
+Setup (same venv as the backend):
+```
+python -m pip install -r requirements-ai.txt     # ultralytics + torch + opencv (large download)
+```
+and in `.env`: `AI_ENGINE_PATH=..` (the repo root, the folder that contains `ai_engine/`).
+The YOLO weights (`models/yolo11n.pt`) are downloaded automatically on the first analysis (internet needed once).
+
+The pipeline writes the annotated video as `mp4v`, which browsers cannot play, so the backend re-encodes it
+to H.264 with ffmpeg (`imageio-ffmpeg` is installed with `requirements.txt`; or set `FFMPEG_PATH`).
+If ffmpeg is unavailable the analysis still succeeds and a warning is logged.
+
+If `ai_engine` or `ultralytics` cannot be imported, jobs end as `failed` with
+"The AI pipeline is not installed on this server" (details in the server log).

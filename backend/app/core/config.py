@@ -42,7 +42,11 @@ class Settings(BaseSettings):
 
     # AI engine integration
     ai_engine_path: str = ""
-    ai_model_path: str = "yolo11n.pt"
+    ai_model_path: str = "models/yolo11n.pt"  # downloaded here automatically on first use
+    # H.264 re-encode of the annotated video so browsers can play it. Empty = auto-detect
+    # (ffmpeg on PATH, else the copy bundled with imageio-ffmpeg).
+    ffmpeg_path: str = ""
+    video_transcode_timeout_seconds: int = 900
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -73,6 +77,13 @@ class Settings(BaseSettings):
         if not path.is_absolute():
             path = BACKEND_ROOT / path
         return path.resolve()
+
+    @property
+    def ai_model_file(self) -> str:
+        path = Path(self.ai_model_path)
+        if not path.is_absolute():
+            path = BACKEND_ROOT / path
+        return str(path)
 
     @property
     def ai_engine_dir(self) -> Path | None:

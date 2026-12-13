@@ -7,6 +7,7 @@ pydantic==2.14.4
 pydantic-settings==2.16.4
 python-multipart==0.0.32
 PyJWT==2.15.1
+imageio-ffmpeg==0.8.2
 
 # tests
 pytest==9.2.0

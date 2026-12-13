@@ -6,7 +6,7 @@ The AI pipeline converts to pixels itself.
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.event import EventOut
 
@@ -40,30 +40,29 @@ def _check_points(points: list[Point], name: str) -> list[Point]:
 
 
 class AnalysisConfig(BaseModel):
-    """Processing configuration sent by the frontend as JSON."""
+    """Processing configuration sent by the frontend as JSON.
+
+    Mirrors exactly what VideoAnalysisPipeline accepts. Anything else is rejected rather than
+    silently ignored. (Unattended-object detection always runs with the AI engine's defaults.)
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    restricted_zone: list[Point] | None = Field(
-        default=None, description="Polygon, >= 3 points, normalized 0..1"
+    restricted_zone: list[Point] = Field(
+        description="Restricted-zone polygon, >= 3 points, normalized 0..1"
     )
-    virtual_line: list[Point] | None = Field(
-        default=None, description="Exactly 2 points, normalized 0..1"
+    virtual_line: list[Point] = Field(
+        description="Virtual line, exactly 2 points, normalized 0..1"
     )
-    detect_unattended: bool = False
-    unattended_min_seconds: float = Field(default=20.0, gt=0, le=3600)
-    unattended_owner_radius: float = Field(default=0.15, gt=0, le=1)
 
-    frame_stride: int = Field(default=5, ge=1, le=60)
-    confidence_threshold: float = Field(default=0.35, gt=0, le=1)
-    image_size: int = Field(default=640, ge=160, le=1920, multiple_of=32)
-    track_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    frame_stride: int = Field(default=5, ge=1, le=60, description="Analyse every Nth frame")
+    confidence_threshold: float = Field(default=0.1, gt=0, le=1)
+    target_width: int = Field(default=854, ge=160, le=1920, description="Max frame width (px)")
+    target_height: int = Field(default=480, ge=120, le=1080, description="Max frame height (px)")
 
     @field_validator("restricted_zone")
     @classmethod
     def _zone(cls, pts):
-        if pts is None:
-            return pts
         _check_points(pts, "restricted_zone")
         if len(pts) < 3:
             raise ValueError("restricted_zone needs at least 3 points")
@@ -83,8 +82,6 @@ class AnalysisConfig(BaseModel):
     @field_validator("virtual_line")
     @classmethod
     def _line(cls, pts):
-        if pts is None:
-            return pts
         _check_points(pts, "virtual_line")
         if len(pts) != 2:
             raise ValueError("virtual_line needs exactly 2 points")
@@ -92,14 +89,6 @@ class AnalysisConfig(BaseModel):
         if ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5 < 1e-3:
             raise ValueError("virtual_line points are the same")
         return pts
-
-    @model_validator(mode="after")
-    def _at_least_one_rule(self):
-        if not (self.restricted_zone or self.virtual_line or self.detect_unattended):
-            raise ValueError(
-                "Enable at least one rule: restricted_zone, virtual_line or detect_unattended"
-            )
-        return self
 
 
 class AnalysisCreated(BaseModel):
