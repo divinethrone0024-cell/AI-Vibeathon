@@ -5,7 +5,7 @@ import numpy as np
 
 class ObjectTracker:
 
-    TARGET_CLASSES = [0, 2, 3, 5, 7]
+    TARGET_CLASSES = [0, 2, 3, 5, 7, 24, 26, 28]
 
     def __init__(
         self,
