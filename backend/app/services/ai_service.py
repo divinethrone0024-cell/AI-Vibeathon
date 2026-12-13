@@ -1,23 +1,35 @@
 """The ONLY module that talks to the AI engine (ai_engine/).
 
-Contract expected from the AI engineer (see the request sent to them):
+Real contract (verified against ai_engine/pipeline/video_analysis_pipeline.py):
 
-    pipeline = VideoAnalysisPipeline(config_dict)
-    pipeline.run(video_path="/abs/input.mp4", output_dir="/abs/output_dir")
+    pipeline = VideoAnalysisPipeline(normalized_zone, normalized_line, model_path,
+                                     frame_stride, target_width, target_height,
+                                     confidence_threshold)
+    summary = pipeline.run(video_path, output_dir)
 
-which must write, inside output_dir:
-    unified_events.json, unified_analysis.mp4, evidence/EVT-xxxxxx.jpg
+which writes, inside output_dir:
+    unified_events.json   {source_video, video_metadata, processing, total_events,
+                           event_counts, events:[{event_id, event_type, track_id,
+                           timestamp_seconds, detected_at_utc, details,
+                           evidence:{frame_index, reference_point, image_path}}]}
+    unified_analysis.mp4  (written as mp4v: re-encoded here to H.264 for browsers)
+    evidence/EVT-xxxxxx.jpg
 
-If the contract changes, only this file changes.
+If the AI engine changes, only this file changes.
 """
 import json
 import logging
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.core.config import get_settings
+from app.schemas.analysis import AnalysisConfig
 
 logger = logging.getLogger(__name__)
 
@@ -26,13 +38,16 @@ PIPELINE_CLASS = "VideoAnalysisPipeline"
 EVENTS_FILE = "unified_events.json"
 VIDEO_FILE = "unified_analysis.mp4"
 
+# video_metadata also contains the server-side file path ("source"): never pass that on.
+PUBLIC_VIDEO_FIELDS = ("fps", "total_frames", "width", "height", "duration_seconds")
+
 
 class AIPipelineError(Exception):
     """Failure whose message is safe to show to API clients."""
 
 
 class AIPipelineUnavailable(AIPipelineError):
-    """The ai_engine package (or the pipeline module) cannot be imported."""
+    """The ai_engine package (or its dependencies, e.g. ultralytics) cannot be imported."""
 
 
 @dataclass
@@ -67,26 +82,57 @@ def _load_pipeline_class():
         ) from exc
 
 
-def build_pipeline_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Map the API configuration to the pipeline's config (normalized 0..1 coordinates)."""
-    return {**config, "model_path": get_settings().ai_model_path}
+def build_pipeline_kwargs(config: dict[str, Any]) -> dict[str, Any]:
+    """Stored configuration -> VideoAnalysisPipeline constructor arguments.
+
+    Re-validated here (filling defaults) so a config saved by an older version of the API
+    gives a clear failure instead of a KeyError deep inside a worker thread.
+    """
+    try:
+        cfg = AnalysisConfig.model_validate(config)
+    except ValidationError as exc:
+        fields = ", ".join(sorted({".".join(str(p) for p in e["loc"]) for e in exc.errors()}))
+        raise AIPipelineError(f"Stored analysis configuration is invalid ({fields})") from exc
+    return {
+        "normalized_zone": [tuple(p) for p in cfg.restricted_zone],
+        "normalized_line": [tuple(p) for p in cfg.virtual_line],
+        "model_path": get_settings().ai_model_file,
+        "frame_stride": cfg.frame_stride,
+        "target_width": cfg.target_width,
+        "target_height": cfg.target_height,
+        "confidence_threshold": cfg.confidence_threshold,
+    }
+
+
+def _safe_message(exc: BaseException, *hide: Path) -> str:
+    """Error text for API clients, with server paths removed."""
+    text = f"{type(exc).__name__}: {exc}"
+    for path in (*hide, get_settings().storage_root):
+        text = text.replace(str(path), "<storage>")
+    return text[:500]
 
 
 def run_pipeline(video_path: Path, output_dir: Path, config: dict[str, Any]) -> AIResult:
     pipeline_cls = _load_pipeline_class()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    kwargs = build_pipeline_kwargs(config)
     try:
-        pipeline = pipeline_cls(build_pipeline_config(config))
+        # A NEW pipeline per job: it owns a fresh YOLO tracker, so jobs never share track state.
+        pipeline = pipeline_cls(**kwargs)
         pipeline.run(video_path=str(video_path), output_dir=str(output_dir))
     except AIPipelineError:
         raise
     except Exception as exc:  # noqa: BLE001  - the AI code can raise anything
         logger.exception("AI pipeline crashed for %s", video_path.name)
-        raise AIPipelineError(f"AI pipeline failed: {type(exc).__name__}: {exc}") from exc
+        raise AIPipelineError(f"AI pipeline failed: {_safe_message(exc, video_path)}") from exc
 
-    return parse_outputs(output_dir)
+    result = parse_outputs(output_dir)
+    make_browser_playable(result.annotated_video)
+    return result
 
+
+# ---------------- outputs ----------------
 
 def parse_outputs(output_dir: Path) -> AIResult:
     events_file = output_dir / EVENTS_FILE
@@ -100,20 +146,17 @@ def parse_outputs(output_dir: Path) -> AIResult:
         payload = json.loads(events_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise AIPipelineError(f"{EVENTS_FILE} is not valid JSON") from exc
-
-    # Accept {"video": {...}, "events": [...]} or a bare list of events.
-    if isinstance(payload, list):
-        raw_events, video_info = payload, None
-    elif isinstance(payload, dict) and isinstance(payload.get("events"), list):
-        raw_events, video_info = payload["events"], payload.get("video")
-    else:
+    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
         raise AIPipelineError(f"{EVENTS_FILE} has an unexpected structure")
 
-    events = [_parse_event(raw, output_dir) for raw in raw_events]
+    events = [_parse_event(raw, output_dir) for raw in payload["events"]]
     ids = [e.event_id for e in events]
     if len(ids) != len(set(ids)):
         raise AIPipelineError("AI pipeline produced duplicate event IDs")
-    return AIResult(events=events, annotated_video=video_file, video_metadata=video_info)
+
+    meta = payload.get("video_metadata") or {}
+    public_meta = {k: meta[k] for k in PUBLIC_VIDEO_FIELDS if k in meta} or None
+    return AIResult(events=events, annotated_video=video_file, video_metadata=public_meta)
 
 
 def _parse_event(raw: Any, output_dir: Path) -> ParsedEvent:
@@ -126,19 +169,19 @@ def _parse_event(raw: Any, output_dir: Path) -> ParsedEvent:
     except (KeyError, TypeError, ValueError) as exc:
         raise AIPipelineError(f"AI event is missing/invalid required field: {exc}") from exc
 
-    details = dict(raw.get("details") or raw.get("event_details") or {})
-    for key in ("class_name", "confidence", "reference_point"):
-        if key in raw and key not in details:
-            details[key] = raw[key]
+    evidence = raw.get("evidence") or {}
+    details = dict(raw.get("details") or {})
+    if evidence.get("reference_point") is not None:
+        details["reference_point"] = evidence["reference_point"]
 
     return ParsedEvent(
         event_id=event_id,
         event_type=event_type,
         timestamp_seconds=timestamp,
         track_id=_to_int(raw.get("track_id")),
-        frame_index=_to_int(raw.get("frame_index", raw.get("evidence_frame_index"))),
+        frame_index=_to_int(evidence.get("frame_index")),
         details=details,
-        evidence_file=_evidence_file(raw.get("evidence_path"), output_dir, event_id),
+        evidence_file=_evidence_file(evidence.get("image_path"), output_dir, event_id),
     )
 
 
@@ -158,3 +201,53 @@ def _evidence_file(value: Any, output_dir: Path, event_id: str) -> Path | None:
         logger.warning("Evidence file for %s missing or outside output dir: %s", event_id, value)
         return None
     return candidate
+
+
+# ---------------- browser-playable video ----------------
+
+def find_ffmpeg() -> str | None:
+    configured = get_settings().ffmpeg_path
+    if configured:
+        return configured if Path(configured).is_file() else None
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:  # bundled binary installed by `pip install imageio-ffmpeg`
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def make_browser_playable(video_file: Path) -> bool:
+    """The AI pipeline writes MPEG-4 Part 2 ("mp4v"), which browsers refuse to play.
+    Re-encode to H.264 in place. Never fails the analysis: the events are still valid."""
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None:
+        logger.warning(
+            "ffmpeg not found: annotated video stays mp4v and will NOT play in browsers. "
+            "Run `pip install imageio-ffmpeg` or set FFMPEG_PATH."
+        )
+        return False
+    temp = video_file.with_suffix(".h264.mp4")
+    command = [
+        ffmpeg, "-y", "-loglevel", "error", "-i", str(video_file),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(temp),
+    ]
+    try:
+        subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            timeout=get_settings().video_transcode_timeout_seconds,
+        )
+        temp.replace(video_file)
+        return True
+    except subprocess.CalledProcessError as exc:
+        logger.error("ffmpeg failed: %s", exc.stderr.decode(errors="replace")[-500:])
+    except Exception:  # noqa: BLE001
+        logger.exception("Video re-encode failed")
+    temp.unlink(missing_ok=True)
+    return False
