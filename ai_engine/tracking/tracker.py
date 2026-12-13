@@ -1,4 +1,3 @@
-
 from ultralytics import YOLO
 import numpy as np
 
@@ -16,6 +15,17 @@ class ObjectTracker:
         self.model = YOLO(model_path)
         self.confidence_threshold = confidence_threshold
         self.image_size = image_size
+
+    def reset(self):
+        """
+        Forget all tracks and restart IDs, keeping the loaded model.
+
+        Call this before analysing a new video.
+        """
+        predictor = getattr(self.model, "predictor", None)
+
+        for tracker in getattr(predictor, "trackers", None) or []:
+            tracker.reset()
 
     def track(self, frame: np.ndarray) -> list[dict]:
 
