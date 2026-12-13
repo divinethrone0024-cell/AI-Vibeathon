@@ -8,7 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings
 from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
-from app.api.routes import analyses, results
+from app.core.security import ensure_secret_configured
+from app.api.routes import analyses, audit, auth, results
 
 settings = get_settings()
 setup_logging(settings.log_level)
@@ -17,6 +18,7 @@ logger = logging.getLogger("nexusvision")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    ensure_secret_configured()  # refuse to start without a real JWT secret
     settings.storage_root.mkdir(parents=True, exist_ok=True)
     logger.info("%s backend starting (storage: %s)", settings.app_name, settings.storage_root)
     try:
@@ -42,8 +44,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 register_error_handlers(app)
+app.include_router(auth.router)
 app.include_router(analyses.router)
 app.include_router(results.router)
+app.include_router(audit.router)
 
 
 @app.get("/health", tags=["health"])

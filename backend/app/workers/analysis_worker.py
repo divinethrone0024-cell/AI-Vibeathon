@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 
 from app.database.connection import SessionLocal
 from app.database.models import Analysis, Event
-from app.services import ai_service, storage_service
+from app.services import ai_service, audit_service, storage_service
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,15 @@ def run_analysis(analysis_id: str) -> None:
             analysis.completed_at = _now()
             db.commit()
             logger.info("Analysis %s: completed with %d events", analysis_id, len(result.events))
+            audit_service.record(
+                "analysis.completed",
+                "video",
+                f"Analysis of '{analysis.original_filename}' completed with {len(result.events)} events",
+                organization_id=analysis.organization_id,
+                resource_type="analysis",
+                resource_id=analysis_id,
+                details={"total_events": len(result.events)},
+            )
         except Exception as exc:  # noqa: BLE001
             db.rollback()
             if isinstance(exc, ai_service.AIPipelineError):
@@ -83,6 +92,16 @@ def run_analysis(analysis_id: str) -> None:
                 logger.exception("Analysis %s failed unexpectedly", analysis_id)
                 message = GENERIC_ERROR
             _mark_failed(analysis_id, message)
+            audit_service.record(
+                "analysis.failed",
+                "video",
+                f"Analysis of '{analysis.original_filename}' failed",
+                "Failed",
+                organization_id=analysis.organization_id,
+                resource_type="analysis",
+                resource_id=analysis_id,
+                details={"reason": message},
+            )
 
 
 def _mark_failed(analysis_id: str, message: str) -> None:

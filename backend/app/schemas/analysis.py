@@ -120,6 +120,27 @@ class AnalysisStatus(BaseModel):
     completed_at: datetime | None = None
 
 
+class AnalysisSummary(BaseModel):
+    """One row of the history list."""
+
+    analysis_id: str
+    status: Status
+    original_filename: str
+    # Number of detected events; null until the analysis is completed.
+    total_events: int | None = None
+    error_message: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class AnalysisList(BaseModel):
+    items: list[AnalysisSummary]
+    total: int  # matching rows across all pages
+    limit: int
+    offset: int
+
+
 class AnalysisResults(BaseModel):
     analysis_id: str
     status: Status
