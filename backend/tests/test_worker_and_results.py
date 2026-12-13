@@ -1,12 +1,14 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from sqlalchemy import select
 
 from app.database.models import Analysis, Event
 from app.services import ai_service
 from app.workers import analysis_worker
-from tests.conftest import FakePipeline, upload
+from tests.conftest import GOOD_CONFIG, FakePipeline, upload
 
 
 def _status(client, analysis_id):
@@ -44,15 +46,18 @@ def test_successful_analysis_end_to_end(client, inline_worker, fake_ai, db, sett
     assert res.status_code == 200
     body = res.json()
     assert body["total_events"] == 2
-    assert body["event_counts"] == {"restricted_zone_intrusion": 2}
+    assert body["event_counts"] == {"restricted_zone_intrusion": 1, "line_crossing": 1}
     first = body["events"][0]
     assert first["event_id"] == "EVT-000001"
     assert first["track_id"] == 3
     assert first["timestamp_seconds"] == 1.33
-    assert first["details"]["class_name"] == "person"
+    assert first["frame_index"] == 40
+    assert first["details"]["reference_point"] == [120.5, 300.0]
+    assert body["events"][1]["details"]["direction"] == "left_to_right"
     assert first["evidence_url"] == f"/api/v1/analyses/{aid}/evidence/EVT-000001"
     assert body["annotated_video_url"] == f"/api/v1/analyses/{aid}/video"
-    assert body["video_info"]["fps"] == 25.0
+    assert body["video_info"] == {"fps": 25.0, "total_frames": 750, "width": 854,
+                                  "height": 480, "duration_seconds": 30.0}  # no server "source" path
     assert "/home" not in json.dumps(body) and str(settings.storage_root) not in json.dumps(body)
 
     # DB persistence: relative paths, events linked to the analysis
@@ -95,6 +100,7 @@ def test_zero_events_is_a_valid_completed_result(client, inline_worker, monkeypa
         events = []
 
     monkeypatch.setattr(ai_service, "_load_pipeline_class", lambda: Quiet)
+    monkeypatch.setattr(ai_service, "make_browser_playable", lambda path: True)
     aid = upload(client).json()["analysis_id"]
     body = client.get(f"/api/v1/analyses/{aid}/results").json()
     assert body["total_events"] == 0 and body["events"] == [] and body["event_counts"] == {}
@@ -122,13 +128,14 @@ def test_ai_pipeline_not_installed_marks_failed(client, inline_worker):
 def test_pipeline_crash_marks_failed_without_leaking_paths(client, inline_worker, monkeypatch, caplog):
     class Crash(FakePipeline):
         def run(self, video_path, output_dir):
-            raise RuntimeError("cuda exploded at /secret/host/path")
+            raise RuntimeError(f"Video not found: {video_path} (cuda exploded)")
 
     monkeypatch.setattr(ai_service, "_load_pipeline_class", lambda: Crash)
     aid = upload(client).json()["analysis_id"]
     s = _status(client, aid)
     assert s["status"] == "failed"
-    assert "RuntimeError" in s["error_message"]
+    assert "RuntimeError" in s["error_message"] and "cuda exploded" in s["error_message"]
+    assert "/input.mp4" not in s["error_message"] and "analyses/" not in s["error_message"]  # no server paths
     assert "AI pipeline crashed" in caplog.text  # logged with traceback
     assert client.get(f"/api/v1/analyses/{aid}/results").json()["error"]["code"] == "analysis_failed"
 
@@ -160,6 +167,7 @@ def test_failed_analysis_stores_no_partial_events(client, inline_worker, monkeyp
         events = [dict(FakePipeline.events[0]), dict(FakePipeline.events[0])]
 
     monkeypatch.setattr(ai_service, "_load_pipeline_class", lambda: DupIds)
+    monkeypatch.setattr(ai_service, "make_browser_playable", lambda path: True)
     aid = upload(client).json()["analysis_id"]
     assert _status(client, aid)["status"] == "failed"
     assert db.scalar(select(Event).where(Event.analysis_id == aid)) is None
@@ -217,9 +225,28 @@ def test_path_traversal_in_stored_path_is_blocked(client, inline_worker, fake_ai
 
 def test_evidence_outside_output_dir_is_ignored_by_adapter(tmp_path):
     (tmp_path / "unified_analysis.mp4").write_bytes(b"v")
-    (tmp_path / "unified_events.json").write_text(
-        json.dumps([{"event_id": "E1", "event_type": "t", "timestamp_seconds": 1,
-                     "evidence_path": "../../etc/passwd"}])
+    event = dict(FakePipeline.events[0])
+    event["evidence"] = {"frame_index": 1, "image_path": "../../etc/passwd"}
+    (tmp_path / "unified_events.json").write_text(json.dumps({"events": [event]}))
+    assert ai_service.parse_outputs(tmp_path).events[0].evidence_file is None
+
+
+def test_pipeline_receives_the_configuration(client, inline_worker, fake_ai, settings):
+    upload(client)
+    kw = FakePipeline.last_kwargs
+    assert kw["normalized_zone"] == [(0.1, 0.1), (0.6, 0.1), (0.6, 0.9), (0.1, 0.9)]
+    assert kw["normalized_line"] == [(0.1, 0.5), (0.9, 0.5)]
+    assert kw["frame_stride"] == 5 and kw["confidence_threshold"] == 0.4
+    assert (kw["target_width"], kw["target_height"]) == (854, 480)
+    assert kw["model_path"] == settings.ai_model_file and kw["model_path"].endswith("yolo11n.pt")
+
+
+def test_stored_config_missing_defaults_or_invalid(tmp_path):
+    kw = ai_service.build_pipeline_kwargs(
+        {"restricted_zone": [[0.1, 0.1], [0.6, 0.1], [0.6, 0.9]], "virtual_line": [[0, 0.5], [1, 0.5]]}
     )
-    result = ai_service.parse_outputs(tmp_path)
-    assert result.events[0].evidence_file is None
+    assert kw["frame_stride"] == 5 and kw["target_width"] == 854  # defaults filled in
+    with pytest.raises(ai_service.AIPipelineError, match="configuration is invalid"):
+        ai_service.build_pipeline_kwargs({"restricted_zone": [[0, 0], [1, 1]]})
+    with pytest.raises(ai_service.AIPipelineError, match="image_size"):  # field from an old API version
+        ai_service.build_pipeline_kwargs({**GOOD_CONFIG, "image_size": 640})

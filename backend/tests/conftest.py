@@ -25,12 +25,21 @@ from app.main import app  # noqa: E402
 from app.services import ai_service  # noqa: E402
 from app.workers import analysis_worker  # noqa: E402
 
+REAL_PIPELINE_MODULE = ai_service.PIPELINE_MODULE
 FAKE_MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 2048
 GOOD_CONFIG = {
     "restricted_zone": [[0.1, 0.1], [0.6, 0.1], [0.6, 0.9], [0.1, 0.9]],
+    "virtual_line": [[0.1, 0.5], [0.9, 0.5]],
     "frame_stride": 5,
     "confidence_threshold": 0.4,
 }
+
+
+@pytest.fixture(autouse=True)
+def ai_engine_not_importable(monkeypatch):
+    """Default: the AI engine is "not installed", whatever is on this machine, so tests behave
+    the same on a laptop that has ai_engine + ultralytics. Tests that need it opt in."""
+    monkeypatch.setattr(ai_service, "PIPELINE_MODULE", "nexusvision_missing_ai_engine.pipeline")
 
 
 @pytest.fixture(autouse=True)
@@ -123,49 +132,68 @@ def settings():
 
 
 class FakePipeline:
-    """Test double that follows the contract expected from ai_engine's pipeline."""
+    """Test double with the REAL VideoAnalysisPipeline constructor and output format."""
 
     events = [
         {
             "event_id": "EVT-000001",
             "event_type": "restricted_zone_intrusion",
             "track_id": 3,
-            "class_name": "person",
-            "confidence": 0.81,
             "timestamp_seconds": 1.33,
-            "frame_index": 40,
-            "reference_point": [120.5, 300.0],
-            "evidence_path": "evidence/EVT-000001.jpg",
+            "detected_at_utc": "2026-12-13T10:00:00+00:00",
+            "details": {},
+            "evidence": {"frame_index": 40, "reference_point": [120.5, 300.0],
+                         "image_path": "evidence/EVT-000001.jpg"},
         },
         {
             "event_id": "EVT-000002",
-            "event_type": "restricted_zone_intrusion",
+            "event_type": "line_crossing",
             "track_id": 5,
             "timestamp_seconds": 4.0,
-            "frame_index": 120,
-            "details": {"note": "x"},
-            "evidence_path": "evidence/EVT-000002.jpg",
+            "detected_at_utc": "2026-12-13T10:00:03+00:00",
+            "details": {"direction": "left_to_right"},
+            "evidence": {"frame_index": 120, "reference_point": [10, 20],
+                         "image_path": "evidence/EVT-000002.jpg"},
         },
     ]
+    last_kwargs: dict = {}
 
-    def __init__(self, config):
-        self.config = config
+    def __init__(self, normalized_zone, normalized_line, model_path="yolo11n.pt",
+                 frame_stride=5, target_width=854, target_height=480,
+                 confidence_threshold=0.1):
+        FakePipeline.last_kwargs = dict(
+            normalized_zone=normalized_zone, normalized_line=normalized_line,
+            model_path=model_path, frame_stride=frame_stride, target_width=target_width,
+            target_height=target_height, confidence_threshold=confidence_threshold,
+        )
 
-    def run(self, video_path, output_dir):
+    def run(self, video_path, output_dir="outputs"):
         assert Path(video_path).is_file()
         out = Path(output_dir)
         (out / "evidence").mkdir(parents=True, exist_ok=True)
         for e in self.events:
-            (out / e["evidence_path"]).write_bytes(b"\xff\xd8\xff\xe0JPEG-" + e["event_id"].encode())
+            (out / e["evidence"]["image_path"]).write_bytes(b"\xff\xd8\xff\xe0JPEG-" + e["event_id"].encode())
         (out / "unified_analysis.mp4").write_bytes(b"VIDEO" * 1000)
-        (out / "unified_events.json").write_text(
-            json.dumps({"video": {"fps": 25.0, "width": 854, "height": 480}, "events": self.events})
-        )
+        counts: dict = {}
+        for e in self.events:
+            counts[e["event_type"]] = counts.get(e["event_type"], 0) + 1
+        summary = {
+            "source_video": str(video_path),  # the real pipeline includes this server path
+            "video_metadata": {"source": str(video_path), "fps": 25.0, "total_frames": 750,
+                               "width": 854, "height": 480, "duration_seconds": 30.0},
+            "processing": {"processed_frames": 150, "frame_stride": 5},
+            "total_events": len(self.events),
+            "event_counts": counts,
+            "events": self.events,
+        }
+        (out / "unified_events.json").write_text(json.dumps(summary))
+        return summary
 
 
 @pytest.fixture
 def fake_ai(monkeypatch):
     monkeypatch.setattr(ai_service, "_load_pipeline_class", lambda: FakePipeline)
+    monkeypatch.setattr(ai_service, "make_browser_playable", lambda path: True)
     return FakePipeline
 
 
