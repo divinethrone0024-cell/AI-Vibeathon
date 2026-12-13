@@ -9,6 +9,9 @@ from ai_engine.tracking.tracker import ObjectTracker
 from ai_engine.rules.intrusion_detector import IntrusionDetector
 from ai_engine.rules.line_crossing_detector import LineCrossingDetector
 from ai_engine.rules.unattended_object_detector import UnattendedObjectDetector
+from ai_engine.rules.loitering_detector import LoiteringDetector
+from ai_engine.rules.wrong_way_detector import WrongWayDetector
+from ai_engine.rules.crowd_density_detector import CrowdDensityDetector
 
 from ai_engine.events.event_manager import EventManager
 
@@ -19,20 +22,86 @@ class VideoAnalysisPipeline:
     event management and annotated video generation.
 
     Assumes one stable camera view per processing session.
+
+    All rule detectors share the output of a single tracker call per
+    sampled frame. The intrusion, line-crossing and unattended-object
+    rules are enabled by default. The loitering, wrong-way and crowd
+    rules are enabled when their configuration is supplied.
     """
+
+    FEATURES = (
+        "intrusion",
+        "line_crossing",
+        "unattended_object",
+        "loitering",
+        "wrong_way",
+        "crowd",
+    )
 
     def __init__(
         self,
-        normalized_zone,
-        normalized_line,
+        normalized_zone=None,
+        normalized_line=None,
         model_path="yolo11n.pt",
         frame_stride=5,
         target_width=854,
         target_height=480,
         confidence_threshold=0.1,
+        loitering=None,
+        wrong_way=None,
+        crowd=None,
+        enabled_features=None,
     ):
-        if len(normalized_line) != 2:
+        """
+        Args:
+            loitering: dict with "zone" plus optional LoiteringDetector
+                settings.
+            wrong_way: dict with "allowed_direction" plus optional "zone"
+                and WrongWayDetector settings.
+            crowd: dict with "zone" plus optional CrowdDensityDetector
+                settings.
+            enabled_features: dict of feature name to bool, overriding
+                the defaults.
+        """
+        overrides = dict(enabled_features or {})
+        unknown = set(overrides) - set(self.FEATURES)
+
+        if unknown:
+            raise ValueError(f"Unknown features: {sorted(unknown)}")
+
+        self.enabled_features = {
+            "intrusion": True,
+            "line_crossing": True,
+            "unattended_object": True,
+            "loitering": loitering is not None,
+            "wrong_way": wrong_way is not None,
+            "crowd": crowd is not None,
+            **overrides,
+        }
+
+        required = {
+            "intrusion": normalized_zone,
+            "line_crossing": normalized_line,
+            "loitering": loitering,
+            "wrong_way": wrong_way,
+            "crowd": crowd,
+        }
+
+        for feature, config in required.items():
+            if self.enabled_features[feature] and config is None:
+                raise ValueError(
+                    f"Feature '{feature}' is enabled but not configured"
+                )
+
+        if (
+            self.enabled_features["line_crossing"]
+            and len(normalized_line) != 2
+        ):
             raise ValueError("normalized_line must contain two points")
+
+        self.loitering_config = loitering
+        self.wrong_way_config = wrong_way
+        self.crowd_config = crowd
 
         self.normalized_zone = normalized_zone
         self.normalized_line = normalized_line
@@ -43,6 +112,10 @@ class VideoAnalysisPipeline:
         self.target_height = target_height
         self.confidence_threshold = confidence_threshold
 
+        # Fail on invalid rule settings before loading the model.
+        self.initialize_rules(1000, 1000)
+        self.clear_rules()
+
         self.tracker = ObjectTracker(
             model_path=model_path,
             confidence_threshold=confidence_threshold,
@@ -50,9 +123,27 @@ class VideoAnalysisPipeline:
 
         self.event_manager = EventManager()
 
+    def clear_rules(self):
+        """Discard all rule detectors and their state."""
         self.intrusion_detector = None
         self.line_detector = None
         self.unattended_detector = None
+        self.loitering_detector = None
+        self.wrong_way_detector = None
+        self.crowd_detector = None
+
+    def active_detectors(self):
+        """Return the initialized detectors in processing order."""
+        detectors = (
+            self.intrusion_detector,
+            self.line_detector,
+            self.unattended_detector,
+            self.loitering_detector,
+            self.wrong_way_detector,
+            self.crowd_detector,
+        )
+
+        return [detector for detector in detectors if detector is not None]
 
     @staticmethod
     def normalized_point_to_pixel(point, width, height):
@@ -66,73 +157,162 @@ class VideoAnalysisPipeline:
     def initialize_rules(self, width, height):
         """Convert normalized configuration into frame coordinates."""
 
-        self.intrusion_detector = IntrusionDetector.from_normalized_zone(
-            normalized_zone=self.normalized_zone,
-            frame_width=width,
-            frame_height=height,
-        )
+        self.clear_rules()
 
-        line_start = self.normalized_point_to_pixel(
-            self.normalized_line[0], width, height
-        )
+        if self.enabled_features["intrusion"]:
+            self.intrusion_detector = IntrusionDetector.from_normalized_zone(
+                normalized_zone=self.normalized_zone,
+                frame_width=width,
+                frame_height=height,
+            )
 
-        line_end = self.normalized_point_to_pixel(
-            self.normalized_line[1], width, height
-        )
+        if self.enabled_features["line_crossing"]:
+            line_start = self.normalized_point_to_pixel(
+                self.normalized_line[0], width, height
+            )
 
-        self.line_detector = LineCrossingDetector(
-            line_start=line_start,
-            line_end=line_end,
-        )
+            line_end = self.normalized_point_to_pixel(
+                self.normalized_line[1], width, height
+            )
 
-        self.unattended_detector = UnattendedObjectDetector()
+            self.line_detector = LineCrossingDetector(
+                line_start=line_start,
+                line_end=line_end,
+            )
+
+        if self.enabled_features["unattended_object"]:
+            self.unattended_detector = UnattendedObjectDetector()
+
+        if self.enabled_features["loitering"]:
+            settings = dict(self.loitering_config)
+
+            self.loitering_detector = LoiteringDetector.from_normalized_zone(
+                settings.pop("zone"), width, height, **settings
+            )
+
+        if self.enabled_features["wrong_way"]:
+            self.wrong_way_detector = WrongWayDetector.from_normalized_config(
+                frame_width=width,
+                frame_height=height,
+                **self.wrong_way_config,
+            )
+
+        if self.enabled_features["crowd"]:
+            settings = dict(self.crowd_config)
+
+            self.crowd_detector = CrowdDensityDetector.from_normalized_zone(
+                settings.pop("zone"), width, height, **settings
+            )
 
     def draw_configuration(self, frame):
-        """Draw the configured zone and virtual line."""
+        """Draw the configuration of every enabled rule."""
 
-        zone = np.array(
-            self.intrusion_detector.restricted_zone,
-            dtype=np.int32,
-        )
+        if self.intrusion_detector is not None:
+            zone = np.array(
+                self.intrusion_detector.restricted_zone,
+                dtype=np.int32,
+            )
 
-        cv2.polylines(
-            frame,
-            [zone],
-            True,
-            (0, 255, 0),
-            2,
-        )
+            cv2.polylines(
+                frame,
+                [zone],
+                True,
+                (0, 255, 0),
+                2,
+            )
 
-        zone_label_position = tuple(zone[0])
+            zone_label_position = tuple(zone[0])
 
+            cv2.putText(
+                frame,
+                "RESTRICTED ZONE",
+                zone_label_position,
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 255, 0),
+                2,
+            )
+
+        if self.line_detector is not None:
+            start = self.line_detector.line_start
+            end = self.line_detector.line_end
+
+            cv2.line(
+                frame,
+                start,
+                end,
+                (255, 0, 0),
+                2,
+            )
+
+            cv2.putText(
+                frame,
+                "VIRTUAL LINE",
+                (start[0], max(20, start[1] - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 0, 0),
+                2,
+            )
+
+        if self.loitering_detector is not None:
+            self.draw_zone(
+                frame,
+                self.loitering_detector.zone,
+                "LOITERING ZONE",
+                (0, 165, 255),
+            )
+
+        if self.crowd_detector is not None:
+            self.draw_zone(
+                frame,
+                self.crowd_detector.zone,
+                f"CROWD: {self.crowd_detector.current_count}",
+                (255, 0, 255),
+            )
+
+        if self.wrong_way_detector is not None:
+            detector = self.wrong_way_detector
+
+            if detector.zone is not None:
+                self.draw_zone(
+                    frame, detector.zone, "VEHICLE ZONE", (255, 255, 0)
+                )
+
+            height, width = frame.shape[:2]
+            direction_x, direction_y = detector.allowed_direction
+            start = (width - 70, height - 60)
+            end = (
+                round(start[0] + 40 * direction_x),
+                round(start[1] + 40 * direction_y),
+            )
+
+            cv2.arrowedLine(frame, start, end, (255, 255, 0), 2, tipLength=0.3)
+            cv2.putText(
+                frame,
+                "ALLOWED",
+                (width - 100, height - 10),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (255, 255, 0),
+                1,
+            )
+
+    @staticmethod
+    def draw_zone(frame, zone, label, color):
+        """Draw one labelled polygon."""
+        points = np.array(zone, dtype=np.int32)
+
+        cv2.polylines(frame, [points], True, color, 2)
+
+        x, y = points[0]
         cv2.putText(
             frame,
-            "RESTRICTED ZONE",
-            zone_label_position,
+            label,
+            (int(x), max(15, int(y) + 15)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
-            (0, 255, 0),
-            2,
-        )
-
-        start = self.line_detector.line_start
-        end = self.line_detector.line_end
-
-        cv2.line(
-            frame,
-            start,
-            end,
-            (255, 0, 0),
-            2,
-        )
-
-        cv2.putText(
-            frame,
-            "VIRTUAL LINE",
-            (start[0], max(20, start[1] - 10)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (255, 0, 0),
+            color,
             2,
         )
 
@@ -259,26 +439,10 @@ class VideoAnalysisPipeline:
 
         raw_events = []
 
-        raw_events.extend(
-            self.intrusion_detector.process(
-                tracks,
-                timestamp_seconds,
+        for detector in self.active_detectors():
+            raw_events.extend(
+                detector.process(tracks, timestamp_seconds)
             )
-        )
-
-        raw_events.extend(
-            self.line_detector.process(
-                tracks,
-                timestamp_seconds,
-            )
-        )
-
-        raw_events.extend(
-            self.unattended_detector.process(
-                tracks,
-                timestamp_seconds,
-            )
-        )
 
         return tracks, raw_events
 
@@ -293,16 +457,19 @@ class VideoAnalysisPipeline:
         evidence_dir = output_dir / "evidence"
         evidence_dir.mkdir(parents=True, exist_ok=True)
 
+        # Remove snapshots left by a previous analysis in this directory.
+        for old_snapshot in evidence_dir.glob("EVT-*.jpg"):
+            old_snapshot.unlink()
+
         video_output = output_dir / "unified_analysis.mp4"
         json_output = output_dir / "unified_events.json"
 
         # Reset event history for each run.
         self.event_manager = EventManager()
 
-        # Reset rule states for each run.
-        self.intrusion_detector = None
-        self.line_detector = None
-        self.unattended_detector = None
+        # Reset tracker and rule states for each run.
+        self.tracker.reset()
+        self.clear_rules()
 
         writer = None
         processed_frames = 0
@@ -417,6 +584,8 @@ class VideoAnalysisPipeline:
             processed_frames=processed_frames,
             frame_stride=self.frame_stride,
         )
+
+        summary["enabled_features"] = dict(self.enabled_features)
 
         self.event_manager.save_json(
             json_output,
