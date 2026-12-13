@@ -1,60 +1,418 @@
+
 import { create } from "zustand";
+
 import {
-  addEdge, applyEdgeChanges, applyNodeChanges,
-  type Connection, type Edge, type EdgeChange, type Node, type NodeChange,
+  addEdge,
+  applyEdgeChanges,
+  applyNodeChanges,
+  type Connection,
+  type Edge,
+  type EdgeChange,
+  type Node,
+  type NodeChange,
 } from "@xyflow/react";
+
 import { defOf } from "../../api/mocks/catalog";
+import { getCurrentUser, hasPermission } from "../../auth/auth";
+
+// --------------------------------------------------
+// TYPES
+// --------------------------------------------------
+
+export type NodeStatus = "idle" | "running" | "done" | "error";
 
 export type NodeData = {
   type: string;
   params: Record<string, unknown>;
-  status: "idle" | "running" | "done" | "error";
+  status: NodeStatus;
 };
+
 export type FlowNode = Node<NodeData>;
 
-const defaultParams = (type: string) =>
-  Object.fromEntries(defOf(type).params.filter((p) => p.default !== undefined).map((p) => [p.key, p.default]));
+export type EditorState = {
+  nodes: FlowNode[];
+  edges: Edge[];
+  selectedId: string | null;
 
-const mk = (id: string, type: string, x: number, y: number): FlowNode => ({
-  id, type: "base", position: { x, y }, data: { type, params: defaultParams(type), status: "idle" },
-});
+  // React Flow handlers
+  onNodesChange: (changes: NodeChange<FlowNode>[]) => void;
+  onEdgesChange: (changes: EdgeChange[]) => void;
+  onConnect: (connection: Connection) => void;
 
-const TEMPLATE_NODES = [
-  mk("n1", "video_input", 0, 120), mk("n2", "detector", 280, 120), mk("n3", "tracker", 560, 120),
-  mk("n4", "zone_rule", 840, 120), mk("n5", "alert", 1120, 120),
-];
-const e = (id: string, s: string, sh: string, t: string, th: string): Edge => ({
-  id, source: s, sourceHandle: sh, target: t, targetHandle: th,
-});
-const TEMPLATE_EDGES = [
-  e("e1", "n1", "frames", "n2", "frames"), e("e2", "n2", "detections", "n3", "detections"),
-  e("e3", "n3", "tracks", "n4", "tracks"), e("e4", "n4", "events", "n5", "events"),
-];
-
-type EditorState = {
-  nodes: FlowNode[]; edges: Edge[]; selectedId: string | null;
-  onNodesChange: (c: NodeChange<FlowNode>[]) => void;
-  onEdgesChange: (c: EdgeChange[]) => void;
-  onConnect: (c: Connection) => void;
+  // Selection
   select: (id: string | null) => void;
+
+  // Node operations
   addNode: (type: string, x: number, y: number) => void;
   setParam: (id: string, key: string, value: unknown) => void;
+
+  // Workflow operations
   clear: () => void;
+  loadGraph: (nodes: FlowNode[], edges: Edge[]) => void;
+
+  // Execution status
+  setNodeStatus: (id: string, status: NodeStatus) => void;
+  setAllNodeStatuses: (status: NodeStatus) => void;
 };
+
+// --------------------------------------------------
+// PERMISSION HELPERS
+// --------------------------------------------------
+
+const canEditWorkflows = (): boolean => {
+  const currentUser = getCurrentUser();
+
+  return Boolean(
+    currentUser &&
+      hasPermission(currentUser.role, "workflows.update"),
+  );
+};
+
+// --------------------------------------------------
+// NODE HELPERS
+// --------------------------------------------------
+
+const defaultParams = (type: string): Record<string, unknown> => {
+  try {
+    const definition = defOf(type);
+
+    return Object.fromEntries(
+      definition.params
+        .filter((param) => param.default !== undefined)
+        .map((param) => [param.key, param.default])
+    );
+  } catch {
+    console.warn(`NEXUS Vision: Unknown node type "${type}"`);
+    return {};
+  }
+};
+
+const createNode = (
+  id: string,
+  type: string,
+  x: number,
+  y: number
+): FlowNode => ({
+  id,
+  type: "base",
+  position: { x, y },
+  data: {
+    type,
+    params: defaultParams(type),
+    status: "idle",
+  },
+});
+
+// --------------------------------------------------
+// DEFAULT WORKFLOW
+// --------------------------------------------------
+
+const createInitialGraph = () => {
+  const nodes: FlowNode[] = [
+    createNode("n1", "video_input", 0, 120),
+    createNode("n2", "detector", 280, 120),
+    createNode("n3", "tracker", 560, 120),
+    createNode("n4", "zone_rule", 840, 120),
+    createNode("n5", "alert", 1120, 120),
+  ];
+
+  const edges: Edge[] = [
+    {
+      id: "e1",
+      source: "n1",
+      sourceHandle: "frames",
+      target: "n2",
+      targetHandle: "frames",
+    },
+    {
+      id: "e2",
+      source: "n2",
+      sourceHandle: "detections",
+      target: "n3",
+      targetHandle: "detections",
+    },
+    {
+      id: "e3",
+      source: "n3",
+      sourceHandle: "tracks",
+      target: "n4",
+      targetHandle: "tracks",
+    },
+    {
+      id: "e4",
+      source: "n4",
+      sourceHandle: "events",
+      target: "n5",
+      targetHandle: "events",
+    },
+  ];
+
+  return { nodes, edges };
+};
+
+// --------------------------------------------------
+// NODE ID GENERATION
+// --------------------------------------------------
 
 let counter = 100;
 
+const generateNodeId = (nodes: FlowNode[]): string => {
+  let id: string;
+
+  do {
+    counter += 1;
+    id = `n${counter}`;
+  } while (nodes.some((node) => node.id === id));
+
+  return id;
+};
+
+// --------------------------------------------------
+// STORE
+// --------------------------------------------------
+
+const initialGraph = createInitialGraph();
+
 export const useEditor = create<EditorState>((set, get) => ({
-  nodes: TEMPLATE_NODES, edges: TEMPLATE_EDGES, selectedId: null,
-  onNodesChange: (c) => set({ nodes: applyNodeChanges(c, get().nodes) }),
-  onEdgesChange: (c) => set({ edges: applyEdgeChanges(c, get().edges) }),
-  onConnect: (c) => set({ edges: addEdge(c, get().edges) }),
-  select: (id) => set({ selectedId: id }),
-  addNode: (type, x, y) => set({ nodes: [...get().nodes, mk(`n${++counter}`, type, x, y)] }),
-  setParam: (id, key, value) =>
+  nodes: initialGraph.nodes,
+  edges: initialGraph.edges,
+  selectedId: null,
+
+  // ----------------------------------------------
+  // REACT FLOW NODE CHANGES
+  // ----------------------------------------------
+
+  onNodesChange: (changes) => {
+    if (!canEditWorkflows()) return;
+
+    set((state) => {
+      const nodes = applyNodeChanges(changes, state.nodes);
+
+      const remainingIds = new Set(nodes.map((node) => node.id));
+
+      // Remove connections belonging to deleted nodes.
+      const edges = state.edges.filter(
+        (edge) =>
+          remainingIds.has(edge.source) &&
+          remainingIds.has(edge.target)
+      );
+
+      const selectedId =
+        state.selectedId && remainingIds.has(state.selectedId)
+          ? state.selectedId
+          : null;
+
+      return {
+        nodes,
+        edges,
+        selectedId,
+      };
+    });
+  },
+
+  // ----------------------------------------------
+  // REACT FLOW EDGE CHANGES
+  // ----------------------------------------------
+
+  onEdgesChange: (changes) => {
+    if (!canEditWorkflows()) return;
+
+    set((state) => ({
+      edges: applyEdgeChanges(changes, state.edges),
+    }));
+  },
+
+  // ----------------------------------------------
+  // CONNECTION HANDLING
+  // ----------------------------------------------
+
+  onConnect: (connection) => {
+    if (!canEditWorkflows()) return;
+
+    const { source, target, sourceHandle, targetHandle } = connection;
+
+    if (
+      !source ||
+      !target ||
+      !sourceHandle ||
+      !targetHandle ||
+      source === target
+    ) {
+      return;
+    }
+
+    const state = get();
+
+    const alreadyConnected = state.edges.some(
+      (edge) =>
+        edge.source === source &&
+        edge.target === target &&
+        edge.sourceHandle === sourceHandle &&
+        edge.targetHandle === targetHandle
+    );
+
+    if (alreadyConnected) {
+      return;
+    }
+
     set({
-      nodes: get().nodes.map((n) =>
-        n.id === id ? { ...n, data: { ...n.data, params: { ...n.data.params, [key]: value } } } : n),
-    }),
-  clear: () => set({ nodes: [], edges: [], selectedId: null }),
+      edges: addEdge(connection, state.edges),
+    });
+  },
+
+  // ----------------------------------------------
+  // NODE SELECTION
+  // ----------------------------------------------
+
+  select: (id) => {
+    set({
+      selectedId: id,
+    });
+  },
+
+  // ----------------------------------------------
+  // ADD NODE
+  // ----------------------------------------------
+
+  addNode: (type, x, y) => {
+    if (!canEditWorkflows()) return;
+
+    // Only allow node types registered in the catalog.
+    try {
+      defOf(type);
+    } catch {
+      console.error(`Cannot add unknown node type: ${type}`);
+      return;
+    }
+
+    const state = get();
+
+    const newNode = createNode(
+      generateNodeId(state.nodes),
+      type,
+      x,
+      y
+    );
+
+    set({
+      nodes: [...state.nodes, newNode],
+      selectedId: newNode.id,
+    });
+  },
+
+  // ----------------------------------------------
+  // UPDATE NODE PARAMETERS
+  // ----------------------------------------------
+
+  setParam: (id, key, value) => {
+    if (!canEditWorkflows()) return;
+
+    set((state) => ({
+      nodes: state.nodes.map((node) => {
+        if (node.id !== id) {
+          return node;
+        }
+
+        return {
+          ...node,
+          data: {
+            ...node.data,
+            params: {
+              ...node.data.params,
+              [key]: value,
+            },
+          },
+        };
+      }),
+    }));
+  },
+
+  // ----------------------------------------------
+  // CLEAR WORKFLOW
+  // ----------------------------------------------
+
+  clear: () => {
+    if (!canEditWorkflows()) return;
+
+    set({
+      nodes: [],
+      edges: [],
+      selectedId: null,
+    });
+  },
+
+  // ----------------------------------------------
+  // LOAD WORKFLOW GRAPH
+  // ----------------------------------------------
+
+  loadGraph: (nodes, edges) => {
+    // Loading is intentionally allowed for read-only users.
+    // They must be able to open and inspect saved workflows.
+    const restoredNodes = nodes.map((node) => ({
+      ...node,
+      position: { ...node.position },
+      data: {
+        ...node.data,
+        params: { ...node.data.params },
+        status: "idle" as const,
+      },
+    }));
+
+    const restoredEdges = edges.map((edge) => ({
+      ...edge,
+    }));
+
+    set({
+      nodes: restoredNodes,
+      edges: restoredEdges,
+      selectedId: null,
+    });
+
+    // Prevent generated IDs from colliding with loaded nodes.
+    const highestId = restoredNodes.reduce((highest, node) => {
+      const match = node.id.match(/^n(\d+)$/);
+
+      if (!match) return highest;
+
+      return Math.max(highest, Number(match[1]));
+    }, 100);
+
+    counter = Math.max(counter, highestId);
+  },
+
+  // ----------------------------------------------
+  // UPDATE SINGLE NODE EXECUTION STATUS
+  // ----------------------------------------------
+
+  setNodeStatus: (id, status) => {
+    set((state) => ({
+      nodes: state.nodes.map((node) =>
+        node.id === id
+          ? {
+              ...node,
+              data: {
+                ...node.data,
+                status,
+              },
+            }
+          : node
+      ),
+    }));
+  },
+
+  // ----------------------------------------------
+  // UPDATE ALL NODE EXECUTION STATUSES
+  // ----------------------------------------------
+
+  setAllNodeStatuses: (status) => {
+    set((state) => ({
+      nodes: state.nodes.map((node) => ({
+        ...node,
+        data: {
+          ...node.data,
+          status,
+        },
+      })),
+    }));
+  },
 }));
