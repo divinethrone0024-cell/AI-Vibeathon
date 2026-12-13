@@ -7,3 +7,5 @@ outputs/
 sample_videos/
 .pytest_cache/
 .env
+.DS_Store
+node_modules/
