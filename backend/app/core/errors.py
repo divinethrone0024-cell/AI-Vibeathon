@@ -6,8 +6,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
 class AppError(Exception):
-    def __init__(self, status_code: int, code: str, message: str, extra: dict | None = None):
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        extra: dict | None = None,
+        headers: dict[str, str] | None = None,
+    ):
         super().__init__(message)
+        self.headers = headers
         self.status_code = status_code
         self.code = code
         self.message = message
@@ -22,7 +30,9 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def app_error(_: Request, exc: AppError):
         return JSONResponse(
-            _body(exc.code, exc.message, **exc.extra), status_code=exc.status_code
+            _body(exc.code, exc.message, **exc.extra),
+            status_code=exc.status_code,
+            headers=exc.headers,
         )
 
     @app.exception_handler(StarletteHTTPException)

@@ -33,6 +33,13 @@ class Settings(BaseSettings):
     # CORS
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    # Authentication
+    jwt_secret: str = ""  # REQUIRED, >= 32 chars. Generate: python -c "import secrets; print(secrets.token_urlsafe(48))"
+    jwt_expire_minutes: int = 60
+    media_token_expire_seconds: int = 300
+    login_max_attempts: int = 5
+    login_lockout_minutes: int = 15
+
     # AI engine integration
     ai_engine_path: str = ""
     ai_model_path: str = "yolo11n.pt"
