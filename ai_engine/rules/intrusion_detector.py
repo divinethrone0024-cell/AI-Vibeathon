@@ -1,7 +1,7 @@
-
 from datetime import datetime, timezone
 
 from ai_engine.rules.zone import is_inside_zone
+from ai_engine.rules.zone_config import normalized_to_pixel_polygon
 
 
 class IntrusionDetector:
@@ -18,6 +18,26 @@ class IntrusionDetector:
 
         self.track_states = {}
         self.last_seen = {}
+
+    @classmethod
+    def from_normalized_zone(
+        cls,
+        normalized_zone,
+        frame_width,
+        frame_height,
+        track_timeout_seconds=5.0
+    ):
+
+        pixel_zone = normalized_to_pixel_polygon(
+            normalized_zone,
+            frame_width,
+            frame_height
+        )
+
+        return cls(
+            restricted_zone=pixel_zone,
+            track_timeout_seconds=track_timeout_seconds
+        )
 
     def process(self, tracks, timestamp_seconds):
 
@@ -43,10 +63,14 @@ class IntrusionDetector:
                 self.restricted_zone
             )
 
-            previous_state = self.track_states.get(
-                track_id,
-                False
-            )
+            # First observation: establish the initial state.
+            # Do not assume that an object entered the zone.
+            if track_id not in self.track_states:
+                self.track_states[track_id] = current_state
+                self.last_seen[track_id] = timestamp_seconds
+                continue
+
+            previous_state = self.track_states[track_id]
 
             # 2. Generate event on outside -> inside
             if not previous_state and current_state:

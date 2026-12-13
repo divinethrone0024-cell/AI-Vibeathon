@@ -16,7 +16,10 @@ class ObjectDetector:
         2: "car",
         3: "motorcycle",
         5: "bus",
-        7: "truck"
+        7: "truck",
+        24: "backpack",
+        26: "handbag",
+        28: "suitcase"
     }
 
     def __init__(
