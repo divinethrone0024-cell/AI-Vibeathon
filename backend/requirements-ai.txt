@@ -1,0 +1,5 @@
+# AI engine dependencies (the AI engineer did not provide a requirements file yet).
+# Install into the same venv:  python -m pip install -r requirements-ai.txt
+# Match the version the AI engineer used:  pip show ultralytics   (on their machine)
+ultralytics>=8.3,<9
+# ultralytics pulls in torch, numpy and opencv-python automatically (large download).

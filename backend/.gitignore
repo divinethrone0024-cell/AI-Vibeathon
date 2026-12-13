@@ -8,3 +8,6 @@ storage/*
 uploads/*
 !uploads/.gitkeep
 *.db
+*.pt
+models/*
+!models/.gitkeep
