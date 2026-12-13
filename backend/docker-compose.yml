@@ -1,0 +1,23 @@
+# NexusVision: PostgreSQL only. The backend runs from your own Python 3.12 venv.
+# Credentials come from .env (copy .env.example to .env first).
+services:
+  db:
+    image: postgres:16
+    container_name: nexusvision-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexusvision}
+      POSTGRES_USER: ${POSTGRES_USER:-nexusvision}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - nexusvision_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexusvision} -d ${POSTGRES_DB:-nexusvision}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  nexusvision_pgdata:
