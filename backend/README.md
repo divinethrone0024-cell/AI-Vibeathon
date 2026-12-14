@@ -65,13 +65,33 @@ Permissions per role are the same table as `frontend/src/auth/auth.ts`; the back
 - `<img>` and `<video>` cannot send headers, so call `POST /api/v1/analyses/{id}/media-token` and append
   `?token=<token>` to the evidence/video URLs. The token works for that one analysis for 5 minutes.
 
+## Event review (human decisions)
+
+The AI only raises *candidate* events; every event starts `pending` and nothing marks it confirmed
+automatically. A signed-in person decides with
+`PATCH /api/v1/analyses/{id}/events/{event_id}/review` and `{"status": "...", "note": "optional, max 1000 chars"}`.
+
+| status | permission (same names as the frontend) | roles |
+|---|---|---|
+| `confirmed` | `alerts.acknowledge` | analyst, operator, org admin, super admin |
+| `dismissed` | `alerts.resolve` | operator, org admin, super admin |
+| `escalated` | `alerts.update` | operator, org admin, super admin |
+| `pending` (reopen) | `alerts.update` | operator, org admin, super admin |
+
+Viewers cannot review. Setting the status an event already has returns `409`. Other organizations get `404`.
+The response is the updated event (`review_status`, `reviewed_by`, `reviewed_at`, `review_note` plus the
+unchanged AI fields). `GET .../results` returns the same fields on every event and `review_counts`
+(`pending`, `confirmed`, `dismissed`, `escalated`). `GET /api/v1/analyses` returns `pending_review` per analysis.
+Each decision is written to the audit log as `event.reviewed` with the previous status, new status and note
+(`GET /api/v1/audit-logs?action=event.reviewed`), which is the review history.
+
 ## Audit log
 
 `GET /api/v1/audit-logs` (needs `audit.view`; organization users see only their own organization).
 Filters: `action`, `module`, `result` (Success/Failed/Stopped), `actor`, `q`, `date_from`, `date_to`,
 `limit`, `offset`; `organization_id` for super admin.
 Recorded: logins (success, failure, lockout), permission denials, uploads, analysis completed/failed,
-and every view of results, evidence and annotated video. Passwords and tokens are never stored.
+event review decisions, and every view of results, evidence and annotated video. Passwords and tokens are never stored.
 The table is append-only: there is no edit/delete API and PostgreSQL rejects `UPDATE`/`DELETE` on it.
 
 ## API
@@ -87,6 +107,7 @@ The table is append-only: there is no edit/delete API and PostgreSQL rejects `UP
 | POST | `/api/v1/analyses/{id}/media-token` | short-lived token for evidence/video URLs |
 | GET | `/api/v1/analyses/{id}/evidence/{event_id}` | JPEG (Bearer or `?token=`) |
 | GET | `/api/v1/analyses/{id}/video` | MP4, supports Range (Bearer or `?token=`) |
+| PATCH | `/api/v1/analyses/{id}/events/{event_id}/review` | confirm / dismiss / escalate / reopen an event |
 | GET | `/api/v1/audit-logs` | audit trail |
 
 `config` (JSON string; coordinates are normalized 0..1). Both `restricted_zone` and `virtual_line` are

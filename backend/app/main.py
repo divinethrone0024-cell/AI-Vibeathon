@@ -9,7 +9,7 @@ from app.core.config import get_settings
 from app.core.errors import register_error_handlers
 from app.core.logging import setup_logging
 from app.core.security import ensure_secret_configured
-from app.api.routes import analyses, audit, auth, results
+from app.api.routes import analyses, audit, auth, events, results
 
 settings = get_settings()
 setup_logging(settings.log_level)
@@ -47,6 +47,7 @@ register_error_handlers(app)
 app.include_router(auth.router)
 app.include_router(analyses.router)
 app.include_router(results.router)
+app.include_router(events.router)
 app.include_router(audit.router)
 
 

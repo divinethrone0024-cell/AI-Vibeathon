@@ -117,6 +117,8 @@ class AnalysisSummary(BaseModel):
     original_filename: str
     # Number of detected events; null until the analysis is completed.
     total_events: int | None = None
+    # Events still waiting for a human decision; null until the analysis is completed.
+    pending_review: int | None = None
     error_message: str | None = None
     created_at: datetime
     started_at: datetime | None = None
@@ -135,6 +137,8 @@ class AnalysisResults(BaseModel):
     status: Status
     total_events: int
     event_counts: dict[str, int]
+    # How many events are in each review status (all four keys always present).
+    review_counts: dict[str, int]
     events: list[EventOut]
     annotated_video_url: str | None
     video_info: dict[str, Any] | None = None

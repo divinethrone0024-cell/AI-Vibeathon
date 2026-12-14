@@ -12,7 +12,7 @@ from app.database.models import Analysis, Event, User
 from app.schemas.analysis import AnalysisResults
 from app.schemas.auth import MediaToken
 from app.schemas.event import EventOut
-from app.services import analysis_service, audit_service, storage_service
+from app.services import analysis_service, audit_service, review_service, storage_service
 
 router = APIRouter(prefix="/api/v1/analyses", tags=["results"])
 
@@ -32,7 +32,7 @@ def _require_completed(analysis: Analysis) -> None:
     raise AppError(409, f"analysis_{analysis.status}", message, {"status": analysis.status})
 
 
-def _event_out(analysis_id: str, event: Event) -> EventOut:
+def event_out(analysis_id: str, event: Event) -> EventOut:
     return EventOut(
         event_id=event.event_id,
         event_type=event.event_type,
@@ -43,6 +43,10 @@ def _event_out(analysis_id: str, event: Event) -> EventOut:
         evidence_url=(
             f"{_base_url(analysis_id)}/evidence/{event.event_id}" if event.evidence_path else None
         ),
+        review_status=event.review_status,
+        reviewed_by=event.reviewed_by_email,
+        reviewed_at=event.reviewed_at,
+        review_note=event.review_note,
     )
 
 
@@ -99,7 +103,8 @@ def get_results(
         status=analysis.status,
         total_events=len(events),
         event_counts=counts,
-        events=[_event_out(analysis_id, e) for e in events],
+        review_counts=review_service.review_counts(db, analysis_id),
+        events=[event_out(analysis_id, e) for e in events],
         annotated_video_url=(
             f"{_base_url(analysis_id)}/video" if analysis.output_video_path else None
         ),
