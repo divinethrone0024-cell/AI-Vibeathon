@@ -32,6 +32,9 @@ class ScriptedTracker:
     def __init__(self, model_path="yolo11n.pt", confidence_threshold=0.1, image_size=640):
         self.calls = 0
 
+    def reset(self):  # the real ObjectTracker.reset(): forget tracks before each new video
+        self.calls = 0
+
     def track(self, frame):
         i, self.calls = self.calls, self.calls + 1
         if i < 10:  # walk right along y=300: from outside the zone into it

@@ -72,12 +72,13 @@ def list_analyses(
                 status=a.status,
                 original_filename=a.original_filename,
                 total_events=count if a.status == "completed" else None,
+                pending_review=pending if a.status == "completed" else None,
                 error_message=a.error_message,
                 created_at=a.created_at,
                 started_at=a.started_at,
                 completed_at=a.completed_at,
             )
-            for a, count in rows
+            for a, count, pending in rows
         ],
         total=total,
         limit=limit,

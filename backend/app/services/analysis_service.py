@@ -79,15 +79,23 @@ def get_analysis_or_404(db: Session, analysis_id: str) -> Analysis:
 
 def list_analyses(
     db: Session, user: User, status: str | None, limit: int, offset: int
-) -> tuple[list[tuple[Analysis, int]], int]:
-    """Newest first, limited to the user's organization. Returns ([(analysis, count)], total)."""
+) -> tuple[list[tuple[Analysis, int, int]], int]:
+    """Newest first, limited to the user's organization.
+
+    Returns ([(analysis, event_count, pending_review_count)], total_matching)."""
     event_count = (
         select(func.count(Event.id))
         .where(Event.analysis_id == Analysis.id)
         .correlate(Analysis)
         .scalar_subquery()
     )
-    query = select(Analysis, event_count)
+    pending_count = (
+        select(func.count(Event.id))
+        .where(Event.analysis_id == Analysis.id, Event.review_status == "pending")
+        .correlate(Analysis)
+        .scalar_subquery()
+    )
+    query = select(Analysis, event_count, pending_count)
     count_query = select(func.count()).select_from(Analysis)
     if status:
         query = query.where(Analysis.status == status)
@@ -99,7 +107,7 @@ def list_analyses(
         query.order_by(Analysis.created_at.desc(), Analysis.id.desc()).limit(limit).offset(offset)
     ).all()
     total = db.scalar(count_query) or 0
-    return [(a, n) for a, n in rows], total
+    return [(a, n, p) for a, n, p in rows], total
 
 
 def can_access(user: User, analysis: Analysis) -> bool:

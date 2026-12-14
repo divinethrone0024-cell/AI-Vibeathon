@@ -49,12 +49,17 @@ def _deny(user: User, permission: str, request: Request) -> AppError:
     return AppError(403, "forbidden", "You do not have permission to perform this action")
 
 
+def ensure_permission(user: User, permission: str, request: Request) -> None:
+    """Raise 403 (and audit it) unless the user's role holds `permission`."""
+    if not permissions.has_permission(user.role, permission):
+        raise _deny(user, permission, request)
+
+
 def require_permission(permission: str):
     """Dependency factory: the user must be signed in AND hold `permission`."""
 
     def dependency(request: Request, user: User = Depends(get_current_user)) -> User:
-        if not permissions.has_permission(user.role, permission):
-            raise _deny(user, permission, request)
+        ensure_permission(user, permission, request)
         return user
 
     return dependency

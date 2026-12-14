@@ -27,6 +27,9 @@ JsonType = JSON().with_variant(JSONB(), "postgresql")
 STATUSES = ("queued", "processing", "completed", "failed")
 ROLES = ("super_admin", "organization_admin", "operator", "analyst", "viewer")
 AUDIT_RESULTS = ("Success", "Failed", "Stopped")
+# Matches EventStatus in frontend/src/types/contracts.ts. Events start as "pending": the AI only
+# raises candidates, a person decides what they mean.
+REVIEW_STATUSES = ("pending", "confirmed", "dismissed", "escalated")
 
 # BIGINT on PostgreSQL; SQLite only auto-increments plain INTEGER keys.
 BigIntPk = BigInteger().with_variant(Integer, "sqlite")
@@ -135,6 +138,11 @@ class Event(Base):
         CheckConstraint("timestamp_seconds >= 0", name="ck_events_timestamp_nonneg"),
         Index("ix_events_analysis_type", "analysis_id", "event_type"),
         Index("ix_events_analysis_time", "analysis_id", "timestamp_seconds"),
+        Index("ix_events_analysis_review", "analysis_id", "review_status"),
+        CheckConstraint(
+            "review_status IN ('pending','confirmed','dismissed','escalated')",
+            name="ck_events_review_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -151,5 +159,15 @@ class Event(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    # Human review of the AI's candidate event (last decision; full history is in audit_logs).
+    review_status: Mapped[str] = mapped_column(
+        String(16), default="pending", server_default="pending"
+    )
+    reviewed_by: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    reviewed_by_email: Mapped[str | None] = mapped_column(String(255))  # kept if the user is deleted
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_note: Mapped[str | None] = mapped_column(Text)
 
     analysis: Mapped[Analysis] = relationship(back_populates="events")
