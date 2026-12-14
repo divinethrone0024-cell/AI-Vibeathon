@@ -1,19 +1,31 @@
 """The ONLY module that talks to the AI engine (ai_engine/).
 
-Real contract (verified against ai_engine/pipeline/video_analysis_pipeline.py):
+Real contract (verified against ai_engine/pipeline/video_analysis_pipeline.py and
+ai_engine/pipeline_config.example.json):
 
-    pipeline = VideoAnalysisPipeline(normalized_zone, normalized_line, model_path,
-                                     frame_stride, target_width, target_height,
-                                     confidence_threshold)
+    pipeline = VideoAnalysisPipeline(
+        normalized_zone, normalized_line, model_path, frame_stride,
+        target_width, target_height, confidence_threshold,
+        loitering, wrong_way, crowd, enabled_features,
+    )
     summary = pipeline.run(video_path, output_dir)
 
-which writes, inside output_dir:
+`enabled_features` maps the six feature names (intrusion, line_crossing, unattended_object,
+loitering, wrong_way, crowd) to booleans. An enabled feature needs its configuration
+(normalized_zone / normalized_line / the loitering, wrong_way or crowd dict); the constructor
+raises ValueError otherwise. unattended_object needs none.
+
+run() writes, inside output_dir:
     unified_events.json   {source_video, video_metadata, processing, total_events,
                            event_counts, events:[{event_id, event_type, track_id,
                            timestamp_seconds, detected_at_utc, details,
                            evidence:{frame_index, reference_point, image_path}}]}
     unified_analysis.mp4  (written as mp4v: re-encoded here to H.264 for browsers)
     evidence/EVT-xxxxxx.jpg
+
+Event types are NOT restricted to a known list: whatever `event_type` string the engine emits
+is stored, and detector-specific data (`details`, plus any extra fields such as confidence,
+bbox or severity if the engine adds them) is kept as structured JSON.
 
 If the AI engine changes, only this file changes.
 """
@@ -82,26 +94,48 @@ def _load_pipeline_class():
         ) from exc
 
 
+def _feature_settings(block: Any) -> dict[str, Any]:
+    """A feature's sub-model -> the plain dict the AI engine expects (None values dropped so
+    the engine's own defaults apply)."""
+    return block.model_dump(mode="json", exclude_none=True)
+
+
 def build_pipeline_kwargs(config: dict[str, Any]) -> dict[str, Any]:
     """Stored configuration -> VideoAnalysisPipeline constructor arguments.
 
     Re-validated here (filling defaults) so a config saved by an older version of the API
-    gives a clear failure instead of a KeyError deep inside a worker thread.
+    gives a clear failure instead of a KeyError deep inside a worker thread. Configurations
+    saved before the six-feature upgrade resolve to the three original features.
+
+    Every feature is passed explicitly in `enabled_features`, so behaviour never depends on
+    the engine's implicit defaults; the settings of a disabled feature are not passed at all.
     """
     try:
         cfg = AnalysisConfig.model_validate(config)
     except ValidationError as exc:
         fields = ", ".join(sorted({".".join(str(p) for p in e["loc"]) for e in exc.errors()}))
         raise AIPipelineError(f"Stored analysis configuration is invalid ({fields})") from exc
-    return {
-        "normalized_zone": [tuple(p) for p in cfg.restricted_zone],
-        "normalized_line": [tuple(p) for p in cfg.virtual_line],
+
+    enabled = dict(cfg.enabled_features)
+    kwargs: dict[str, Any] = {
         "model_path": get_settings().ai_model_file,
         "frame_stride": cfg.frame_stride,
         "target_width": cfg.target_width,
         "target_height": cfg.target_height,
         "confidence_threshold": cfg.confidence_threshold,
+        "enabled_features": enabled,
     }
+    if enabled["intrusion"]:
+        kwargs["normalized_zone"] = [tuple(p) for p in cfg.restricted_zone]
+    if enabled["line_crossing"]:
+        kwargs["normalized_line"] = [tuple(p) for p in cfg.virtual_line]
+    if enabled["loitering"]:
+        kwargs["loitering"] = _feature_settings(cfg.loitering)
+    if enabled["wrong_way"]:
+        kwargs["wrong_way"] = _feature_settings(cfg.wrong_way)
+    if enabled["crowd"]:
+        kwargs["crowd"] = _feature_settings(cfg.crowd)
+    return kwargs
 
 
 def _safe_message(exc: BaseException, *hide: Path) -> str:
@@ -118,8 +152,20 @@ def run_pipeline(video_path: Path, output_dir: Path, config: dict[str, Any]) -> 
 
     kwargs = build_pipeline_kwargs(config)
     try:
-        # A NEW pipeline per job: it owns a fresh YOLO tracker, so jobs never share track state.
+        # A NEW pipeline per job: it owns a fresh YOLO tracker and fresh rule detectors, so
+        # jobs never share track or detector state. Never cache or reuse this object.
         pipeline = pipeline_cls(**kwargs)
+    except (ValueError, TypeError) as exc:
+        # The engine validates its settings in the constructor (before loading the model).
+        logger.error("AI engine rejected the configuration for %s: %s", video_path.name, exc)
+        raise AIPipelineError(
+            f"The AI engine rejected the analysis configuration: {_safe_message(exc, video_path)}"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001  - e.g. the model file cannot be loaded
+        logger.exception("AI pipeline could not start for %s", video_path.name)
+        raise AIPipelineError(f"AI pipeline failed: {_safe_message(exc, video_path)}") from exc
+
+    try:
         pipeline.run(video_path=str(video_path), output_dir=str(output_dir))
     except AIPipelineError:
         raise
@@ -159,6 +205,25 @@ def parse_outputs(output_dir: Path) -> AIResult:
     return AIResult(events=events, annotated_video=video_file, video_metadata=public_meta)
 
 
+# Keys of an AI event / its "evidence" block that have their own place in the stored event.
+_EVENT_CORE_KEYS = {"event_id", "event_type", "track_id", "timestamp_seconds",
+                    "detected_at_utc", "details", "evidence"}
+_EVIDENCE_CORE_KEYS = {"frame_index", "image_path", "reference_point"}
+
+
+def _scrub(value: Any, hide: tuple[str, ...]) -> Any:
+    """Remove server paths from any string inside structured details."""
+    if isinstance(value, str):
+        for path in hide:
+            value = value.replace(path, "<storage>")
+        return value
+    if isinstance(value, dict):
+        return {str(k): _scrub(v, hide) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(v, hide) for v in value]
+    return value
+
+
 def _parse_event(raw: Any, output_dir: Path) -> ParsedEvent:
     if not isinstance(raw, dict):
         raise AIPipelineError("An event in the AI output is not an object")
@@ -169,18 +234,31 @@ def _parse_event(raw: Any, output_dir: Path) -> ParsedEvent:
     except (KeyError, TypeError, ValueError) as exc:
         raise AIPipelineError(f"AI event is missing/invalid required field: {exc}") from exc
 
-    evidence = raw.get("evidence") or {}
-    details = dict(raw.get("details") or {})
+    evidence = raw.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    raw_details = raw.get("details")
+    details = dict(raw_details) if isinstance(raw_details, dict) else {}
+
     if evidence.get("reference_point") is not None:
         details["reference_point"] = evidence["reference_point"]
+    # Future-proofing: keep detector-specific data the engine may add outside "details"
+    # (e.g. confidence, bbox, severity on the event; extra evidence fields such as a bbox or
+    # additional image/clip references). Existing keys are never overwritten.
+    for key, value in raw.items():
+        if key not in _EVENT_CORE_KEYS and value is not None:
+            details.setdefault(key, value)
+    for key, value in evidence.items():
+        if key not in _EVIDENCE_CORE_KEYS and value is not None:
+            details.setdefault(key, value)
 
+    hide = (str(output_dir), str(get_settings().storage_root))
     return ParsedEvent(
         event_id=event_id,
         event_type=event_type,
         timestamp_seconds=timestamp,
         track_id=_to_int(raw.get("track_id")),
         frame_index=_to_int(evidence.get("frame_index")),
-        details=details,
+        details=_scrub(details, hide),
         evidence_file=_evidence_file(evidence.get("image_path"), output_dir, event_id),
     )
 
