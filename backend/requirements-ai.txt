@@ -1,5 +1,16 @@
-# AI engine dependencies (the AI engineer did not provide a requirements file yet).
-# Install into the same venv:  python -m pip install -r requirements-ai.txt
-# Match the version the AI engineer used:  pip show ultralytics   (on their machine)
+# AI engine dependencies. Install into the same venv:  python -m pip install -r requirements-ai.txt
+#
+# What ai_engine/ actually imports (checked against the six-feature engine): numpy, cv2 (OpenCV)
+# and ultralytics (YOLO11n + ByteTrack). numpy and opencv-python come in through ultralytics, so
+# they are not listed separately (adding opencv-python-headless next to opencv-python causes
+# duplicate cv2 installs).
+#
+# Python: this backend runs on Python 3.12; the AI engineer developed on 3.13. Checked: the
+# resolver finds a complete install set on 3.12 (ultralytics 8.4.x with torch 2.x), and the
+# AI-engine code path runs under 3.12 in tests/test_real_pipeline.py (YOLO itself replaced by a
+# scripted tracker there). Still to do on a real machine: one run with the actual yolo11n.pt.
+#
+# The AI engineer did not provide a requirements file. To pin exactly what they tested, run
+# `pip freeze | findstr /i "ultralytics torch numpy opencv"` on their machine and copy the
+# versions here, replacing the range below.
 ultralytics>=8.3,<9
-# ultralytics pulls in torch, numpy and opencv-python automatically (large download).

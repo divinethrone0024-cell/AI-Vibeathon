@@ -157,15 +157,34 @@ class FakePipeline:
         },
     ]
     last_kwargs: dict = {}
+    instances: list = []  # every pipeline object ever built: proves a fresh one per analysis
+    FEATURES = ("intrusion", "line_crossing", "unattended_object", "loitering", "wrong_way", "crowd")
 
-    def __init__(self, normalized_zone, normalized_line, model_path="yolo11n.pt",
+    def __init__(self, normalized_zone=None, normalized_line=None, model_path="yolo11n.pt",
                  frame_stride=5, target_width=854, target_height=480,
-                 confidence_threshold=0.1):
+                 confidence_threshold=0.1, loitering=None, wrong_way=None, crowd=None,
+                 enabled_features=None):
+        # Same fail-fast rules as the real constructor.
+        overrides = dict(enabled_features or {})
+        unknown = set(overrides) - set(self.FEATURES)
+        if unknown:
+            raise ValueError(f"Unknown features: {sorted(unknown)}")
+        enabled = {"intrusion": True, "line_crossing": True, "unattended_object": True,
+                   "loitering": loitering is not None, "wrong_way": wrong_way is not None,
+                   "crowd": crowd is not None, **overrides}
+        for feature, value in {"intrusion": normalized_zone, "line_crossing": normalized_line,
+                               "loitering": loitering, "wrong_way": wrong_way,
+                               "crowd": crowd}.items():
+            if enabled[feature] and value is None:
+                raise ValueError(f"Feature '{feature}' is enabled but not configured")
         FakePipeline.last_kwargs = dict(
             normalized_zone=normalized_zone, normalized_line=normalized_line,
             model_path=model_path, frame_stride=frame_stride, target_width=target_width,
             target_height=target_height, confidence_threshold=confidence_threshold,
+            loitering=loitering, wrong_way=wrong_way, crowd=crowd,
+            enabled_features=enabled_features,
         )
+        FakePipeline.instances.append(self)
 
     def run(self, video_path, output_dir="outputs"):
         assert Path(video_path).is_file()

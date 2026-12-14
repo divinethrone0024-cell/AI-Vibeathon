@@ -176,3 +176,119 @@ def test_full_api_flow_with_the_real_pipeline(make_client, anon_client, inline_w
     assert vid.status_code == 200 and vid.content[4:8] == b"ftyp"
     assert anon_client.get(f"{body['annotated_video_url']}?token={token}",
                            headers={"Range": "bytes=0-99"}).status_code == 206
+
+
+# ---------------- six features through the REAL pipeline ----------------
+
+class SixFeatureTracker:
+    """Scripted scene (one sample = 0.5 s): people arrive one by one and then stay put (crowd,
+    rapid gathering, loitering), a car drives UP the frame (wrong way when "down" is allowed),
+    and a backpack is left alone. Only YOLO is replaced; every rule is the real one."""
+
+    def __init__(self, model_path="yolo11n.pt", confidence_threshold=0.1, image_size=640):
+        self.calls = 0
+
+    def reset(self):
+        self.calls = 0
+
+    def track(self, frame):
+        i, self.calls = self.calls, self.calls + 1
+        # A walker (same path as ScriptedTracker's): enters the restricted zone, crosses the line.
+        if i < 10:
+            cx, y2 = 100 + i * 39, 300
+        elif i < 16:
+            cx, y2 = 450, 300 + (i - 10) * 14
+        else:
+            cx, y2 = 450, 384
+        tracks = [{"track_id": 1, "class_id": 0, "class_name": "person", "confidence": 0.9,
+                   "bbox": [cx - 20.0, y2 - 100.0, cx + 20.0, float(y2)]}]
+        for n, arrives in enumerate((0, 4, 8, 12)):  # four people, spread across the frame
+            if i >= arrives:
+                cx = 150 + n * 110
+                tracks.append({"track_id": 10 + n, "class_id": 0, "class_name": "person",
+                               "confidence": 0.9,
+                               "bbox": [cx - 20.0, 300.0, cx + 20.0, 400.0]})
+        car_y2 = max(120.0, 440.0 - i * 20.0)  # moving up, 20 px per sample
+        tracks.append({"track_id": 20, "class_id": 2, "class_name": "car", "confidence": 0.9,
+                       "bbox": [680.0, car_y2 - 60.0, 780.0, car_y2]})
+        tracks.append({"track_id": 30, "class_id": 24, "class_name": "backpack",
+                       "confidence": 0.8, "bbox": [700.0, 420.0, 740.0, 460.0]})
+        return tracks
+
+
+FULL_FRAME = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+SIX_CONFIG = {
+    "restricted_zone": CONFIG["restricted_zone"],
+    "virtual_line": CONFIG["virtual_line"],
+    "frame_stride": 5,
+    "confidence_threshold": 0.1,
+    "loitering": {"zone": FULL_FRAME, "duration_seconds": 3.0},
+    "wrong_way": {"allowed_direction": [0.0, 1.0], "zone": FULL_FRAME},
+    "crowd": {"zone": FULL_FRAME, "occupancy_threshold": 3, "rapid_increase_count": 3},
+}
+
+
+@pytest.fixture
+def six_feature_scene(real_pipeline, monkeypatch):
+    monkeypatch.setattr(sys.modules[real_pipeline.__module__], "ObjectTracker", SixFeatureTracker)
+    return real_pipeline
+
+
+def test_real_pipeline_runs_all_six_features(six_feature_scene, sample_video, tmp_path):
+    result = ai_service.run_pipeline(sample_video, tmp_path / "out", SIX_CONFIG)
+    types_found = {e.event_type for e in result.events}
+    assert {"restricted_zone_intrusion", "line_crossing", "unattended_object_candidate",
+            "loitering", "wrong_way_vehicle", "crowd_density_exceeded",
+            "rapid_gathering"} <= types_found, types_found
+    wrong_way = next(e for e in result.events if e.event_type == "wrong_way_vehicle")
+    assert wrong_way.track_id == 20 and wrong_way.details["class_name"] == "car"
+    assert wrong_way.details["deviation_degrees"] >= 120
+    crowd = next(e for e in result.events if e.event_type == "crowd_density_exceeded")
+    assert crowd.details["person_count"] > 3
+    for e in result.events:
+        assert e.evidence_file and e.evidence_file.is_file()
+
+
+def test_disabling_features_really_switches_them_off(six_feature_scene, sample_video, tmp_path):
+    cfg = {**SIX_CONFIG, "enabled_features": {
+        "intrusion": False, "line_crossing": False, "unattended_object": False,
+        "loitering": False, "wrong_way": False}}
+    result = ai_service.run_pipeline(sample_video, tmp_path / "out", cfg)
+    assert {e.event_type for e in result.events} <= {"crowd_density_exceeded", "rapid_gathering"}
+    assert result.events
+
+
+def test_six_feature_runs_do_not_share_state(six_feature_scene, sample_video, tmp_path):
+    a = ai_service.run_pipeline(sample_video, tmp_path / "a", SIX_CONFIG)
+    b = ai_service.run_pipeline(sample_video, tmp_path / "b", SIX_CONFIG)
+    assert [(e.event_id, e.event_type, e.track_id) for e in a.events] == \
+           [(e.event_id, e.event_type, e.track_id) for e in b.events]
+
+
+def test_full_api_flow_with_six_features(make_client, anon_client, inline_worker,
+                                         six_feature_scene, sample_video):
+    c = make_client()
+    r = c.post(
+        "/api/v1/analyses",
+        files={"video": ("scene.mp4", sample_video.read_bytes(), "video/mp4")},
+        data={"config": __import__("json").dumps(SIX_CONFIG)},
+    )
+    assert r.status_code == 202, r.text
+    aid = r.json()["analysis_id"]
+    assert c.get(f"/api/v1/analyses/{aid}").json()["status"] == "completed"
+
+    body = c.get(f"/api/v1/analyses/{aid}/results").json()
+    assert {"restricted_zone_intrusion", "line_crossing", "loitering", "wrong_way_vehicle",
+            "crowd_density_exceeded", "rapid_gathering"} <= set(body["event_counts"])
+    assert body["enabled_features"] == {name: True for name in (
+        "intrusion", "line_crossing", "unattended_object", "loitering", "wrong_way", "crowd")}
+    assert sum(body["event_counts"].values()) == body["total_events"]
+
+    token = c.post(f"/api/v1/analyses/{aid}/media-token").json()["token"]
+    for ev in body["events"]:
+        img = anon_client.get(f"{ev['evidence_url']}?token={token}")
+        assert img.status_code == 200 and img.content[:2] == b"\xff\xd8"
+    wrong_way = next(e for e in body["events"] if e["event_type"] == "wrong_way_vehicle")
+    reviewed = c.patch(f"/api/v1/analyses/{aid}/events/{wrong_way['event_id']}/review",
+                       json={"status": "confirmed", "note": "car against traffic"})
+    assert reviewed.status_code == 200 and reviewed.json()["review_status"] == "confirmed"

@@ -38,6 +38,18 @@ def parse_config(raw: str) -> AnalysisConfig:
         ) from exc
 
 
+def effective_features(configuration: dict | None) -> dict[str, bool] | None:
+    """Which detection features ran for a stored configuration (None if it cannot be read).
+
+    Rows saved before the six-feature upgrade have no `enabled_features`; re-validating them
+    fills in the defaults they actually ran with (intrusion, line crossing, unattended object).
+    """
+    try:
+        return dict(AnalysisConfig.model_validate(configuration or {}).enabled_features)
+    except ValidationError:
+        return None
+
+
 def create_analysis(
     db: Session, upload: UploadFile, config: AnalysisConfig, user: User
 ) -> Analysis:
@@ -55,7 +67,7 @@ def create_analysis(
         created_by=user.id,
         video_path=video_rel,
         status="queued",
-        configuration=config.model_dump(mode="json"),
+        configuration=config.to_storage(),
     )
     try:
         db.add(analysis)

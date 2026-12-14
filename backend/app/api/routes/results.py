@@ -109,6 +109,7 @@ def get_results(
             f"{_base_url(analysis_id)}/video" if analysis.output_video_path else None
         ),
         video_info=analysis.video_metadata,
+        enabled_features=analysis_service.effective_features(analysis.configuration),
         configuration=analysis.configuration,
     )
 

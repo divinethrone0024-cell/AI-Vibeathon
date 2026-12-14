@@ -110,27 +110,88 @@ The table is append-only: there is no edit/delete API and PostgreSQL rejects `UP
 | PATCH | `/api/v1/analyses/{id}/events/{event_id}/review` | confirm / dismiss / escalate / reopen an event |
 | GET | `/api/v1/audit-logs` | audit trail |
 
-`config` (JSON string; coordinates are normalized 0..1). Both `restricted_zone` and `virtual_line` are
-**required** because the AI pipeline always runs all rules. Unknown fields are rejected, not ignored.
-```json
-{"restricted_zone": [[0.39,0.35],[0.61,0.35],[0.89,0.98],[0.15,0.98]],
- "virtual_line": [[0.28,0.70],[0.78,0.70]],
- "frame_stride": 5, "confidence_threshold": 0.1,
- "target_width": 854, "target_height": 480}
-```
-Only the two shapes are required; the rest show their defaults (the AI engineer's tested values).
-Event types produced: `restricted_zone_intrusion`, `line_crossing`, `unattended_object_candidate`
-(unattended-object detection runs with the AI engine's built-in settings).
+### Analysis configuration (`config`)
 
-Errors always look like `{"error": {"code": "...", "message": "..."}}`.
+`config` is a JSON string. All coordinates are **normalized 0..1**. Unknown fields are rejected, not
+ignored (so a typo fails loudly), and `model_path` is **not** accepted: the server chooses the model.
+Field names and defaults follow `ai_engine/pipeline_config.example.json`.
+
+**Six detection features**, each of which can be switched on or off with `enabled_features`:
+
+| Feature | Event type(s) | Needs |
+|---|---|---|
+| `intrusion` | `restricted_zone_intrusion` | `restricted_zone` |
+| `line_crossing` | `line_crossing` | `virtual_line` |
+| `unattended_object` | `unattended_object_candidate` | nothing (engine defaults) |
+| `loitering` | `loitering` | `loitering` block |
+| `wrong_way` | `wrong_way_vehicle` | `wrong_way` block |
+| `crowd` | `crowd_density_exceeded`, `rapid_gathering` | `crowd` block |
+
+Defaults, which are the AI engine's own: `intrusion`, `line_crossing` and `unattended_object` are ON;
+`loitering`, `wrong_way` and `crowd` are ON only when their block is supplied. `enabled_features` overrides
+that (`{"crowd": false}` turns a feature off even if its block is present). At least one feature must be on.
+A zone / line / block is required only when its feature is on, so an **old request containing just
+`restricted_zone` and `virtual_line` still works exactly as before** (the three original features).
+
+Full example (every feature on; omitted settings take the engine's defaults):
+```json
+{
+  "frame_stride": 5, "confidence_threshold": 0.1, "target_width": 854, "target_height": 480,
+  "enabled_features": {"intrusion": true, "line_crossing": true, "unattended_object": true,
+                       "loitering": true, "wrong_way": true, "crowd": true},
+  "restricted_zone": [[0.39,0.35],[0.61,0.35],[0.89,0.98],[0.15,0.98]],
+  "virtual_line": [[0.28,0.70],[0.78,0.70]],
+  "loitering": {"zone": [[0.20,0.30],[0.80,0.30],[0.95,0.98],[0.05,0.98]],
+                "duration_seconds": 10.0, "exit_grace_seconds": 1.0, "track_timeout_seconds": 5.0},
+  "wrong_way": {"allowed_direction": [0.0, 1.0],
+                "zone": [[0,0],[1,0],[1,1],[0,1]],
+                "history_seconds": 2.0, "min_observations": 4, "min_displacement": 0.03,
+                "angle_threshold_degrees": 120.0, "confirm_observations": 3,
+                "track_timeout_seconds": 5.0},
+  "crowd": {"zone": [[0.10,0.20],[0.90,0.20],[0.98,0.98],[0.02,0.98]],
+            "occupancy_threshold": 10, "rapid_increase_count": 5, "rapid_window_seconds": 10.0,
+            "confirm_seconds": 1.0, "occlusion_grace_seconds": 1.0, "clear_seconds": 3.0}
+}
+```
+Notes: `wrong_way.allowed_direction` is `[dx, dy]` in image coordinates (`[0,1]` = down, `[1,0]` = right);
+`wrong_way.zone` is optional (the road region); `min_displacement` is a fraction of the frame diagonal.
+Every parameter is range-checked before the job is queued (e.g. durations > 0, angle in (0, 180], direction
+non-zero, polygons with 3-64 points, real area and no self-crossing edges), so mistakes give a `422` with the
+field name (`loitering.duration_seconds`, `crowd.zone`, ...) instead of a failed job.
+
+The saved configuration (`analyses.configuration`, also returned by `/results`) is the *resolved* form
+with every default filled in and `enabled_features` listing all six booleans, so each result records exactly
+what ran. `/results` also returns `enabled_features` at the top level. Analyses saved before the six-feature
+upgrade resolve to the three original features.
+
+### Events
+
+`event_counts` and `events[].event_type` are free strings: whatever the AI engine emits is stored and
+returned. Detector-specific data lives in `events[].details` (for example `dwell_duration_seconds` for
+loitering, `deviation_degrees` for wrong-way, `person_count` / `baseline_count` / `increase` for crowd events),
+together with `reference_point`. If the engine later adds fields such as `confidence`, `bbox` or `severity`
+(on the event or in its `evidence` block), they are kept in `details` automatically, with server paths removed.
+Every event, of any type, goes through the same review flow (`pending` / `confirmed` / `dismissed` /
+`escalated`).
+
+Errors always look like `{"error": {"code": "...", "message": "...", "details": [...]}}`.
 
 ## AI integration
 
-Only `app/services/ai_service.py` touches `ai_engine`. It builds
+Only `app/services/ai_service.py` touches `ai_engine`. For every job it builds a **new**
 `VideoAnalysisPipeline(normalized_zone, normalized_line, model_path, frame_stride, target_width,
-target_height, confidence_threshold)` for every job (so jobs never share tracker state), calls
-`.run(video_path, output_dir)` and reads `unified_events.json`, `unified_analysis.mp4` and `evidence/*.jpg`
-from the job's own output folder. Server paths in its output are stripped before anything reaches the API.
+target_height, confidence_threshold, loitering, wrong_way, crowd, enabled_features)` (so jobs never share
+tracker or detector state), calls `.run(video_path, output_dir)` and reads `unified_events.json`,
+`unified_analysis.mp4` and `evidence/*.jpg` from the job's own output folder. All six features are passed
+explicitly in `enabled_features`; the settings of a disabled feature are not passed. If the engine rejects a
+setting in its constructor, the job ends `failed` with a clear message. Server paths in the engine's output
+are stripped before anything reaches the API, and the annotated video is re-encoded from MPEG-4 Part 2 to
+H.264 with ffmpeg so browsers can play it.
+
+**Adding a future detection feature** (weapons, falls, fights, ...) touches only: the feature name and a
+settings sub-model in `app/schemas/analysis.py`, and one mapping in `build_pipeline_kwargs()` in
+`ai_service.py`. Event types need no code at all (free strings), event-specific data goes to the JSON
+`details`, and no new table is needed.
 
 Setup (same venv as the backend):
 ```
